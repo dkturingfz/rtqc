@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(os.path.join(HERE, "..", "bazel-bin", "rtqc"))
@@ -268,6 +269,30 @@ def main():
         same = (open(os.path.join(ou, "t_fastqc", "fastqc_data.txt"), "rb").read() ==
                 open(os.path.join(ol, "t_fastqc", "fastqc_data.txt"), "rb").read())
         ok &= check("lowercase equals uppercase", same)
+
+        # 7. zip report: same files as the directory, reproducible, --noextract / --delete
+        zd = os.path.join(root, "zip"); os.mkdir(zd)
+        made = {}
+        for name, extra in [("both", []), ("again", ["-t", "4"]), ("zip", ["--noextract"]),
+                            ("dir", ["--delete"]), ("zip2", ["--noextract", "--delete"])]:
+            o = os.path.join(zd, name); os.mkdir(o)
+            r = run(extra + ["--outdir", o, smoke])
+            made[name] = (r.returncode, sorted(os.listdir(o)))
+        layout = made == {
+            "both": (0, ["smoke_fastqc", "smoke_fastqc.zip"]),
+            "again": (0, ["smoke_fastqc", "smoke_fastqc.zip"]),
+            "zip": (0, ["smoke_fastqc.zip"]),
+            "dir": (0, ["smoke_fastqc"]),
+            "zip2": (0, ["smoke_fastqc.zip"]),
+        }
+        ok &= check("--noextract/--delete choose zip and directory", layout, "" if layout else repr(made))
+        with zipfile.ZipFile(os.path.join(zd, "both", "smoke_fastqc.zip")) as z:
+            files = ["smoke_fastqc/" + f for f in ("summary.txt", "fastqc_data.txt", "fastqc.fo")]
+            same_zip = (z.testzip() is None and z.namelist() == ["smoke_fastqc/"] + files and
+                        all(z.read(f) == open(os.path.join(zd, "both", f), "rb").read() for f in files))
+        ok &= check("zip holds the same files as the directory", same_zip)
+        zips = [open(os.path.join(zd, d, "smoke_fastqc.zip"), "rb").read() for d in ("both", "again", "zip")]
+        ok &= check("zip is reproducible", zips[0] == zips[1] == zips[2])
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("ALL OK" if ok else "SOME FAIL")

@@ -1,0 +1,37 @@
+# Tests the published binary. Building Rattle itself takes hours, so CI does not build.
+name: release-test
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to test
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Download the released binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir bazel-bin
+          cd bazel-bin
+          gh release download "$TAG" --pattern 'rtqc-x86_64-linux*'
+          sha256sum -c rtqc-x86_64-linux.sha256
+          mv rtqc-x86_64-linux rtqc
+          chmod +x rtqc
+      - run: python3 tests/compare_golden.py
+      - run: python3 tests/test_correctness.py
+      - run: python3 tests/fuzz_diff.py --seed "$GITHUB_RUN_NUMBER" --cases 40

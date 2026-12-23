@@ -30,10 +30,17 @@
 
 ```sh
 bazel build //:rtqc                     # 编译 + 证明检查
-./bazel-bin/rtqc tests/fastq/smoke.fastq  # 输出到 ./smoke_fastqc/{fastqc_data.txt,summary.txt}
+./bazel-bin/rtqc tests/fastq/smoke.fastq  # 输出到 tests/fastq/ 下的 smoke_fastqc/ 与 smoke_fastqc.zip
 python3 tests/compare_golden.py         # 与 FastQC v0.13.0 黄金输出逐字节比对
-python3 tests/test_correctness.py       # 边界/错误路径回归（CRC、死锁、limits、casava 等）
+python3 tests/test_correctness.py       # 边界/错误路径回归（CRC、死锁、limits、casava、zip 等）
+python3 tests/fuzz_diff.py --cases 30   # 随机差分：-t1/2/3/4、stdin、.gz、双文件结果必须一致
 ```
+
+输出：默认同时写 `<name>_fastqc/` 目录和 `<name>_fastqc.zip`（内容相同）；`--noextract` 只写 zip，
+`--delete` 只写目录。不生成 HTML。多个文件一起处理时，`-t N` 的线程平均分给同时处理的文件。
+
+`fuzz_diff.py --java /path/to/fastqc` 会同时与 FastQC v0.13.0 原版对比；失败用例会打印 seed，用
+`--seed N --cases 1` 复现。发布 Release 后，GitHub Actions 会自动对发布的二进制跑以上三个脚本。
 
 ### 构建环境
 

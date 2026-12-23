@@ -4615,6 +4615,73 @@ fn build_fo_report(p: &Parts) -> String {
     out
 }
 
+// ───────────────────────── zip report ─────────────────────────
+
+fn put_u16_le(out: &mut Vec<u8>, v: u16) {
+    out.push((v & 0xff) as u8);
+    out.push((v >> 8) as u8);
+}
+
+fn put_u32_le(out: &mut Vec<u8>, v: u32) {
+    put_u16_le(out, (v & 0xffff) as u16);
+    put_u16_le(out, (v >> 16) as u16);
+}
+
+/// Fields shared by a local header and its central directory record.
+fn put_zip_common(out: &mut Vec<u8>, name_len: usize, size: u32, crc: u32) {
+    put_u16_le(out, 20); // version needed
+    put_u16_le(out, 0x0800); // UTF-8 names
+    put_u16_le(out, 0); // stored
+    put_u16_le(out, 0); // time
+    put_u16_le(out, 0x0021); // 1980-01-01: same input gives the same archive
+    put_u32_le(out, crc);
+    put_u32_le(out, size);
+    put_u32_le(out, size);
+    put_u16_le(out, name_len as u16);
+    put_u16_le(out, 0); // extra field
+}
+
+/// Uncompressed zip archive. A name ending in '/' is a directory.
+/// None if it does not fit the 32-bit zip format.
+fn build_zip(entries: &[(String, &[u8])]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for i in 0..entries.len() {
+        let name = entries[i].0.as_bytes();
+        let body = entries[i].1;
+        let offset = out.len();
+        if name.len() > 0xffff || offset + body.len() + name.len() + 30 > 0xf000_0000 {
+            return None;
+        }
+        let crc = crc32_ieee(body);
+        put_u32_le(&mut out, 0x04034b50);
+        put_zip_common(&mut out, name.len(), body.len() as u32, crc);
+        out.extend_from_slice(name);
+        out.extend_from_slice(body);
+
+        let is_dir = name.len() > 0 && name[name.len() - 1] == b'/';
+        put_u32_le(&mut central, 0x02014b50);
+        put_u16_le(&mut central, 0x0314); // made by: unix
+        put_zip_common(&mut central, name.len(), body.len() as u32, crc);
+        put_u16_le(&mut central, 0); // comment
+        put_u16_le(&mut central, 0); // disk
+        put_u16_le(&mut central, 0); // internal attributes
+        put_u32_le(&mut central, if is_dir { 0x41ed_0010 } else { 0x81a4_0000 }); // 0755 / 0644
+        put_u32_le(&mut central, offset as u32);
+        central.extend_from_slice(name);
+    }
+    let central_at = out.len();
+    out.extend_from_slice(central.as_slice());
+    put_u32_le(&mut out, 0x06054b50);
+    put_u32_le(&mut out, 0); // disks
+    put_u16_le(&mut out, entries.len() as u16);
+    put_u16_le(&mut out, entries.len() as u16);
+    put_u32_le(&mut out, central.len() as u32);
+    put_u32_le(&mut out, central_at as u32);
+    put_u16_le(&mut out, 0); // comment
+    Some(out)
+}
+
 // ───────────────────────── main ─────────────────────────
 
 fn base_name(path: &str) -> String {
@@ -4700,6 +4767,8 @@ struct Opts {
     max_length: usize,
     threads: usize,
     single_stats_parallel: bool,
+    write_dir: bool,
+    write_zip: bool,
 }
 
 fn clone_opts(o: &Opts) -> Opts {
@@ -4734,6 +4803,8 @@ fn clone_opts(o: &Opts) -> Opts {
         max_length: o.max_length,
         threads: o.threads,
         single_stats_parallel: o.single_stats_parallel,
+        write_dir: o.write_dir,
+        write_zip: o.write_zip,
     }
 }
 
@@ -5075,20 +5146,40 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
         }
     }
     let dir = format!("{}/{}_fastqc", out_base, stem);
-    let _ = fs::create_dir(dir.as_str());
-    let data_path = format!("{}/fastqc_data.txt", dir);
-    let summary_path = format!("{}/summary.txt", dir);
-    let fo_path = format!("{}/fastqc.fo", dir);
-    if fs::write(data_path.as_str(), p.data.as_str()).is_err() {
-        eprintln!("Failed to process file {}", display_name);
-        return 1;
-    }
-    if fs::write(summary_path.as_str(), p.summary.as_str()).is_err() {
-        eprintln!("Failed to process file {}", display_name);
-        return 1;
-    }
     let fo = build_fo_report(&p);
-    let _ = fs::write(fo_path.as_str(), fo.as_str());
+    if opts.write_dir {
+        let _ = fs::create_dir(dir.as_str());
+        let data_path = format!("{}/fastqc_data.txt", dir);
+        let summary_path = format!("{}/summary.txt", dir);
+        let fo_path = format!("{}/fastqc.fo", dir);
+        if fs::write(data_path.as_str(), p.data.as_str()).is_err() {
+            eprintln!("Failed to process file {}", display_name);
+            return 1;
+        }
+        if fs::write(summary_path.as_str(), p.summary.as_str()).is_err() {
+            eprintln!("Failed to process file {}", display_name);
+            return 1;
+        }
+        let _ = fs::write(fo_path.as_str(), fo.as_str());
+    }
+    if opts.write_zip {
+        let entries: [(String, &[u8]); 4] = [
+            (format!("{}_fastqc/", stem), "".as_bytes()),
+            (format!("{}_fastqc/summary.txt", stem), p.summary.as_str().as_bytes()),
+            (format!("{}_fastqc/fastqc_data.txt", stem), p.data.as_str().as_bytes()),
+            (format!("{}_fastqc/fastqc.fo", stem), fo.as_str().as_bytes()),
+        ];
+        let zip_path = format!("{}.zip", dir);
+        let written = match build_zip(&entries) {
+            Some(z) => fs::write(zip_path.as_str(), z.as_slice()).is_ok(),
+            None => false,
+        };
+        if !written {
+            eprintln!("Failed to process file {}", display_name);
+            eprintln!("[ERROR] Could not write {}", zip_path);
+            return 1;
+        }
+    }
     0
 }
 
@@ -5117,7 +5208,10 @@ fn run() -> u8 {
         max_length: 0,
         threads: 1,
         single_stats_parallel: false,
+        write_dir: true,
+        write_zip: true,
     };
+    let mut delete_zip = false;
     let mut files: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -5126,6 +5220,7 @@ fn run() -> u8 {
             println!("rtqc — FastQC-compatible sequencing QC tool written in Rattle");
             println!("usage: rtqc [options] FILE.fastq ...   (or: cat FILE.fastq | rtqc stdin)");
             println!("options: -o/--outdir DIR  --nogroup  --expgroup  -q/--quiet  -v/--version");
+            println!("         -t/--threads N  --noextract (zip only)  --delete (directory only)");
             return 0;
         } else if a == "--version" || a == "-v" {
             println!("rtqc 0.1.6 (FastQC v0.13.0 compatible)");
@@ -5179,8 +5274,14 @@ fn run() -> u8 {
             opts.casava = true;
         } else if a == "--nofilter" {
             opts.nofilter = true;
-        } else if a == "-q" || a == "--quiet" || a == "--extract" || a == "--noextract" || a == "--delete" || a == "--svg" || a == "--nano" {
-            // accepted, no effect in rtqc (no zip/html output)
+        } else if a == "--extract" {
+            opts.write_dir = true;
+        } else if a == "--noextract" {
+            opts.write_dir = false;
+        } else if a == "--delete" {
+            delete_zip = true;
+        } else if a == "-q" || a == "--quiet" || a == "--svg" || a == "--nano" {
+            // accepted, no effect in rtqc (no html output)
         } else if a == "-t" || a == "--threads" {
             if i + 1 < args.len() {
                 i += 1;
@@ -5248,6 +5349,9 @@ fn run() -> u8 {
         }
         i += 1;
     }
+
+    // As in FastQC, --delete only drops the zip when the report is also extracted.
+    opts.write_zip = !(delete_zip && opts.write_dir);
 
     if opts.min_length > 0 && opts.max_length > 0 && opts.max_length < opts.min_length {
         eprintln!("[ERROR] Max length value was less than min length");
@@ -5389,12 +5493,16 @@ fn run() -> u8 {
                 end = all_groups.len();
             }
             let mut handles: Vec<std::thread::JoinHandle<u8>> = Vec::new();
+            // Files in this batch share the thread budget; the first ones take the remainder.
+            let batch = end - start;
             for gi in start..end {
+                let share = opts.threads / batch + if gi - start < opts.threads % batch { 1 } else { 0 };
                 let display = all_groups[gi].0.clone();
                 let gfiles = all_groups[gi].1.clone();
                 let first = gfiles[0].clone();
                 let mut o2 = clone_opts(&opts);
-                o2.single_stats_parallel = false;
+                o2.threads = share;
+                o2.single_stats_parallel = share >= 2;
                 let h = std::thread::spawn(move || {
                     process_group(&gfiles, false, display.as_str(), first.as_str(), &o2)
                 });
