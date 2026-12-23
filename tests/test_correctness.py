@@ -145,6 +145,25 @@ def main():
                        base_out == open(os.path.join(o2, "t_fastqc", "fastqc_data.txt"), "rb").read())
         ok &= check("record-chunk -t2 equals -t1 (>1MB plain)", same_chunk2)
 
+        # 6d. --min_length / --max_length across -t1, -t4 and stdin paths
+        lens_dir = os.path.join(root, "lenfilter"); os.mkdir(lens_dir)
+        l1 = os.path.join(lens_dir, "t1"); os.mkdir(l1)
+        l4 = os.path.join(lens_dir, "t4"); os.mkdir(l4)
+        ls = os.path.join(lens_dir, "ls"); os.mkdir(ls)
+        extra_len = ["--min_length", "100", "--max_length", "110"]
+        rl1 = run(extra_len + ["-t", "1", "--outdir", l1, pf], timeout=60)
+        rl4 = run(extra_len + ["-t", "4", "--outdir", l4, pf], timeout=60)
+        rls = subprocess.run([BIN] + extra_len + ["-t", "4", "--outdir", ls, "stdin:t.fastq"],
+                             input=open(pf, "rb").read(), capture_output=True, timeout=60)
+        d1 = open(os.path.join(l1, "t_fastqc", "fastqc_data.txt"), "rb").read()
+        d4 = open(os.path.join(l4, "t_fastqc", "fastqc_data.txt"), "rb").read()
+        ds = open(os.path.join(ls, "t_fastqc", "fastqc_data.txt"), "rb").read()
+        seq_line = [ln for ln in d1.decode().split("\n") if ln.startswith("Total Sequences\t")][0]
+        kept = int(seq_line.split("\t")[1])
+        len_ok = (rl1.returncode == 0 and rl4.returncode == 0 and rls.returncode == 0 and
+                  d1 == d4 == ds and 0 < kept < 40000)
+        ok &= check("--min_length/--max_length -t1/-t4/stdin match (kept=%d)" % kept, len_ok)
+
         # 6d. >50MB variable-length reads: multiple chunks + exact merge + error line numbers
         big = os.path.join(root, "huge.fastq")
         lens = [50, 100, 150, 250, 1000, 77, 333]
@@ -185,6 +204,12 @@ def main():
             bad_pos = 20_000_000 + rel + 1
             bf.seek(bad_pos)
             bf.write(b"X")
+            # also corrupt a midline in a later chunk; earliest chunk error must win deterministically
+            bf.seek(40_000_000)
+            window2 = bf.read(2_000_000)
+            rel2 = window2.find(b"\n+\n")
+            bf.seek(40_000_000 + rel2 + 1)
+            bf.write(b"Y")
         with open(big, "rb") as bf:
             bf.seek(bad_pos - 2_000_000)
             before = bf.read(2_000_000)

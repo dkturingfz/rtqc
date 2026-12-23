@@ -2751,11 +2751,6 @@ fn parse_into(st: &mut Stats, data: &mut [u8], groups: u8, kmers_on: bool, dup_l
             }
         };
         let seq_len = se - ss;
-        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
-            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
-        {
-            continue;
-        }
         let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
         if st.adapter_bp {
             if dup_len > up_len {
@@ -2787,6 +2782,12 @@ fn parse_into(st: &mut Stats, data: &mut [u8], groups: u8, kmers_on: bool, dup_l
                 x
             }
         };
+        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
+            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
+        {
+            // length-filtered reads are ignored by all modules; all 4 lines are consumed
+            continue;
+        }
         let mut filtered = false;
         if casava_filter && find_subslice(&data[hstart..hend], b":Y:").is_some() {
             filtered = true;
@@ -2877,12 +2878,6 @@ fn parse_into_shared(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, du
             }
         };
         let seq_len = se - ss;
-        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
-            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
-        {
-            // length-filtered reads are ignored by all modules
-            continue;
-        }
         let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
         if st.adapter_bp {
             if dup_len > up_len {
@@ -2913,6 +2908,12 @@ fn parse_into_shared(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, du
                 x
             }
         };
+        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
+            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
+        {
+            // length-filtered reads are ignored by all modules; all 4 lines are consumed
+            continue;
+        }
         let mut filtered = false;
         if casava_filter && find_subslice(&data[hstart..hend], b":Y:").is_some() {
             filtered = true;
@@ -3254,7 +3255,7 @@ fn drain_gc_results(
     fin: &mut Stats,
     pending: &mut Vec<(usize, Vec<u64>)>,
     next_gc: &mut usize,
-    first_err: &mut Option<String>,
+    first_err: &mut Option<(usize, String)>,
 ) {
     loop {
         match res_rx.try_recv() {
@@ -3266,8 +3267,19 @@ fn drain_gc_results(
                         pending.push((ci, gc));
                     }
                     Err(e) => {
-                        if first_err.is_none() {
-                            *first_err = Some(e);
+                        let mut take = false;
+                        match first_err {
+                            None => {
+                                take = true;
+                            }
+                            Some(prev) => {
+                                if ci < prev.0 {
+                                    take = true;
+                                }
+                            }
+                        }
+                        if take {
+                            *first_err = Some((ci, e));
                         }
                     }
                 }
@@ -3385,7 +3397,7 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
         fin.max_filter = max_filter;
         let mut pending_gc: Vec<(usize, Vec<u64>)> = Vec::new();
         let mut next_gc = 0usize;
-        let mut first_err: Option<String> = None;
+        let mut first_err: Option<(usize, String)> = None;
         let mut chunk_idx = 0usize;
         let mut rr = 0usize;
         let mut fallback = false;
@@ -3413,6 +3425,9 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                     }
                     chunk_idx += 1;
                     drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
+                    if first_err.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -3434,17 +3449,7 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                 }
             }
         }
-        loop {
-            drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
-            if pending_gc.len() == 0 && next_gc >= chunk_idx {
-                break;
-            }
-            // wait briefly for remaining workers' results (they are already joined)
-            if next_gc + pending_gc.len() >= chunk_idx && pending_gc.len() == 0 {
-                break;
-            }
-            break;
-        }
+        drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
         if fallback {
             let mut wst = new_stats_with_adapters(adapter_defs);
             wst.limits = clone_limits(limits);
@@ -3457,14 +3462,14 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
             parse_stream_file(&mut wst, f2, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
             return Ok(wst);
         }
-        if dispatch_err.is_some() {
-            match dispatch_err {
-                Some(e) => return Err(e),
+        if first_err.is_some() {
+            match first_err {
+                Some((_ci, e)) => return Err(e),
                 None => {}
             }
         }
-        if first_err.is_some() {
-            match first_err {
+        if dispatch_err.is_some() {
+            match dispatch_err {
                 Some(e) => return Err(e),
                 None => {}
             }
