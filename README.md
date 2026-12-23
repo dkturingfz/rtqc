@@ -19,6 +19,13 @@
 | M5 | 三期：gzip 输入（流式 inflate、独立解码线程+解析流水线、CRC/ISIZE 校验、多成员 gzip） | ✅ 完成：单成员/多成员 `.gz` 全模块逐字节一致；28.4MB `.gz` 0.183s（155.7 MB/s 压缩字节），212MB 解压峰值 RSS 62.5MB 不随文件增长 |
 | M6 | 三期：多文件、目录输入、`--casava`/`--nofilter`、`--dup_length`、`fastqc.fo`、SIMD 热路径、单遍读取记录切块数据并行 + 文件级线程并行、性能达标 | ✅ 完成；98.25GB 十文件套件（含长读，冷盘）rtqc 单线程 **422.3 MB/s** / 4 线程 **447.6 MB/s**（每核 111.9），超过 FastQC-Rust v1.1.1（364.4 / 438.8，每核 109.7）与 Sequali 1.0.2（280.9 / 402.0，每核 40.2）；1GB 单文件单线程短读 **615.2 MB/s**、长读 **950.4 MB/s**，`-t4` 短读 **1617.3 MB/s**、长读 **2274.9 MB/s**；Rattle zlib 569.6 MB/s > zlib-rs 493.5 MB/s |
 
+### 预编译 Release 运行要求
+
+- 平台：**x86_64 Linux**（静态链接，无动态库依赖；无需安装 Java / Rattle / Bazel）。
+- CPU：需要支持 **x86-64-v3**（AVX2 / FMA / BMI / LZCNT / POPCNT 等；约 Intel Haswell 2013+ / AMD Zen+）。
+  更老的 x86_64 CPU 可能无法运行（非法指令 `SIGILL`）。
+- ARM64 Linux / macOS / Windows 需要从源码重新构建。
+
 ### 本地运行 / 测试
 
 ```sh
