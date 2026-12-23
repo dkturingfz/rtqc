@@ -15,10 +15,14 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use cond, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.Bool use cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from native.List use length, drop
 from std.Option use Option, none, some
+from RattleIeee.Arithmetic use add as fadd, div as fdiv
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, fin
+from RattleIntegers.Integer use pos
 
 -- ───────────────────────── 碱基字符常数 ─────────────────────────
 abbrev pub A : ℕ
@@ -166,3 +170,128 @@ thr-of s p =
 abbrev pub percentile-of : (offset p : ℕ) → List ℕ → Option ℕ
 percentile-of offset p h =
   elim (thr-of (sum h) p) [ some t ↦ pos-percentile t offset h | none ↦ none ]
+
+-- 组内各位置直方图的长度和（预算上界）
+abbrev pub sum-lens : List (List ℕ) → ℕ
+sum-lens [] = 0
+sum-lens (h ∷ hs) = length h + sum-lens hs
+
+-- group_percentile 的递归聚合：(命中下标和, miss 数, 参与位置数)
+abbrev pub gp-go : (offset p : ℕ) → List (List ℕ) → ℕ × ℕ × ℕ
+gp-go offset p [] = (0, 0, 0)
+gp-go offset p (h ∷ hs) =
+  let rest = gp-go offset p hs in
+  cond (ltb 100 (sum h))
+    (elim (percentile-of offset p h)
+       [ some k ↦ (rest.0 + k, rest.1, rest.2 + 1)
+       | none ↦ (rest.0, rest.1 + 1, rest.2 + 1) ])
+    rest
+
+-- ───────────────────────── 02 组内均值（double 逐项相加） ─────────────────────────
+
+abbrev pub zero-f : Float
+zero-f = fin false 0 (pos 0)
+
+abbrev pub f-of-nat : ℕ → Float
+f-of-nat n = of_int binary64 (pos n)
+
+-- 单位置均值：(wsum as f64) / (cnt as f64)
+abbrev pub mean-pos : (offset : ℕ) → List ℕ → Float
+mean-pos offset h = fdiv binary64 (f-of-nat (wsum-go 0 offset h)) (f-of-nat (acount-go 0 offset h))
+
+-- group_mean 的左到右累加：(最终总和, 参与位置数)
+abbrev pub gm-go : (offset : ℕ) → Float → List (List ℕ) → Float × ℕ
+gm-go offset acc [] = (acc, 0)
+gm-go offset acc (h ∷ hs) =
+  cond (eqb (sum h) zero)
+    (gm-go offset acc hs)
+    (let r = gm-go offset (fadd binary64 acc (mean-pos offset h)) hs in (r.0, suc r.1))
+
+abbrev pub group-mean : (offset : ℕ) → List (List ℕ) → Float
+group-mean offset hs =
+  let r = gm-go offset zero-f hs in
+  cond (eqb r.1 zero) zero-f (fdiv binary64 r.0 (f-of-nat r.1))
+
+-- ───────────────────────── 位置分组的 interval（BaseGroup.makeLinearBaseGroups） ─────────────────────────
+
+abbrev pub p10 : ℕ → ℕ
+p10 zero = 1
+p10 (suc k) = 10 * p10 k
+
+-- 原版 group_count：9 + floor((max_len-9)/interval) + (余数非零 ? 1 : 0)
+abbrev pub lin-count : (max_len interval : ℕ) → ℕ
+lin-count max_len interval =
+  9 + ((max_len - 9) / interval)
+    + cond (eqb ((max_len - 9) % interval) zero) zero 1
+
+-- 按 mult=10^k 依次试 2*mult, 5*mult, 10*mult（fuel 层数）
+abbrev pub lin-go : (max_len mult fuel : ℕ) → ℕ
+lin-go max_len mult zero = 1
+lin-go max_len mult (suc k) =
+  cond (ltb (lin-count max_len (2 * mult)) 75) (2 * mult)
+    (cond (ltb (lin-count max_len (5 * mult)) 75) (5 * mult)
+      (cond (ltb (lin-count max_len (10 * mult)) 75) (10 * mult)
+        (lin-go max_len (10 * mult) k)))
+
+abbrev pub linear-interval : ℕ → ℕ
+linear-interval max_len = cond (leb max_len 9) 1 (lin-go max_len 1 19)
+
+-- ───────────────────────── 位置分组列表（BaseGroup.make*BaseGroups） ─────────────────────────
+
+-- 从 cur 到 max 的单点分组，结构递归于 max
+abbrev pub singles-upto : (cur max : ℕ) → List (ℕ × ℕ)
+singles-upto cur zero = cond (leb cur 0) [(0, 0)] []
+singles-upto cur (suc m) =
+  singles-upto cur m ++ cond (leb cur (suc m)) [(suc m, suc m)] []
+
+abbrev pub exp-next : (max_len s interval : ℕ) → ℕ
+exp-next max_len s interval =
+  cond (eqb s 10 && ltb 75 max_len) 5
+    (cond (eqb s 50 && ltb 200 max_len) 10
+      (cond (eqb s 100 && ltb 300 max_len) 50
+        (cond (eqb s 500 && ltb 1000 max_len) 100
+          (cond (eqb s 1000 && ltb 2000 max_len) 500 interval))))
+
+-- fuel = max_len + 1 足够（每步 starting 至少 +1）
+abbrev pub exp-groups-go : (max_len starting interval fuel : ℕ) → List (ℕ × ℕ)
+exp-groups-go max_len starting interval zero = []
+exp-groups-go max_len starting interval (suc k) =
+  cond (leb starting max_len)
+    ((starting,
+      cond (ltb max_len (starting + interval - 1)) max_len (starting + interval - 1))
+      ∷ exp-groups-go max_len (starting + interval)
+          (exp-next max_len (starting + interval) interval) k)
+    []
+
+abbrev pub exp-groups : (max_len : ℕ) → List (ℕ × ℕ)
+exp-groups max_len = exp-groups-go max_len 1 1 (max_len + 1)
+
+abbrev pub lin-end : (max_len interval start : ℕ) → ℕ
+lin-end max_len interval start =
+  let raw = cond (ltb start 10) start
+    (cond (eqb start 10 && ltb 10 interval) (interval - 1) (start + interval - 1)) in
+  cond (ltb max_len raw) max_len raw
+
+abbrev pub lin-next-start : (interval start : ℕ) → ℕ
+lin-next-start interval start =
+  cond (ltb start 10) (suc start)
+    (cond (eqb start 10 && ltb 10 interval) interval (start + interval))
+
+abbrev pub linear-groups-go : (max_len interval start fuel : ℕ) → List (ℕ × ℕ)
+linear-groups-go max_len interval start zero = []
+linear-groups-go max_len interval start (suc k) =
+  cond (leb start max_len)
+    ((start, lin-end max_len interval start) ∷
+      linear-groups-go max_len interval (lin-next-start interval start) k)
+    []
+
+abbrev pub linear-groups : (max_len : ℕ) → List (ℕ × ℕ)
+linear-groups max_len = linear-groups-go max_len (linear-interval max_len) 1 (max_len + 1)
+
+abbrev pub make-groups-spec : (max_len mode : ℕ) → List (ℕ × ℕ)
+make-groups-spec max_len mode =
+  cond (eqb max_len 0) []
+    (cond (eqb mode 1) (singles-upto 1 max_len)
+      (cond (leb max_len 75) (singles-upto 1 max_len)
+        (cond (eqb mode 2) (exp-groups max_len)
+          (linear-groups max_len))))

@@ -14,8 +14,8 @@ from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given, core-pos_percentile-given
-from Rattle.rtqc.specs use count, sum, scan-first, scan-threshold
+from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given, core-pos_percentile-given, core-linear_interval-given, core-singles_vec-given, core-exp_groups_vec-given, core-linear_groups_vec-given
+from Rattle.rtqc.specs use count, sum, scan-first, scan-threshold, p10, lin-go, singles-upto, exp-groups, exp-groups-go, linear-groups, linear-groups-go
 
 abbrev pub core-count {𝓁} : core-count-given {𝓁, _}
 core-count = record {
@@ -47,4 +47,43 @@ core-pos_percentile = record {
     × (now.count + (length now.h.now - now.offset - now.j) * 18446744073709551615 < 2 ^ 128)
     × (scan-threshold zero zero now.total (drop now.offset now.h.now)
         ≡ scan-threshold now.j now.count now.total (drop now.j (drop now.offset now.h.now)));
+}
+
+abbrev pub core-linear_interval {𝓁} : core-linear_interval-given {𝓁, _}
+core-linear_interval = record {
+  loop-level = λ now.
+    (now.level ≤ 19)
+    × (1 ≤ now.mult)
+    × (now.mult ≡ p10 now.level)
+    × (lin-go now.args.max_len 1 19 ≡ lin-go now.args.max_len now.mult (19 - now.level))
+    × (now.n ≡ now.args.max_len - 9);
+}
+
+abbrev pub core-singles_vec {𝓁} : core-singles_vec-given {𝓁, _}
+core-singles_vec = record {
+  loop-p = λ now.
+    (1 ≤ now.p)
+    × (now.p ≤ now.args.max_len)
+    × (now.groups ≡ singles-upto 1 (now.p - 1));
+}
+
+abbrev pub core-exp_groups_vec {𝓁} : core-exp_groups_vec-given {𝓁, _}
+core-exp_groups_vec = record {
+  loop-starting = λ now.
+    (1 ≤ now.starting)
+    × (1 ≤ now.interval)
+    × (now.interval ≤ 500)
+    × (now.starting + now.fuel > now.args.max_len)
+    × (now.groups ++ exp-groups-go now.args.max_len now.starting now.interval now.fuel
+        ≡ exp-groups now.args.max_len);
+}
+
+abbrev pub core-linear_groups_vec {𝓁} : core-linear_groups_vec-given {𝓁, _}
+core-linear_groups_vec = record {
+  loop-start = λ now.
+    (1 ≤ now.interval)
+    × (1 ≤ now.start)
+    × (now.start + now.fuel > now.args.max_len)
+    × (now.groups ++ linear-groups-go now.args.max_len now.interval now.start now.fuel
+        ≡ linear-groups now.args.max_len);
 }

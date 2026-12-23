@@ -6,6 +6,9 @@
 
 #![dialect(Rattle)]
 
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
 /// 字符 b 在字节切片中出现的次数（specs.count 的数学定义）。
 pub fn count(b: u8, xs: &[u8]) -> usize
     ensures { result ≡ specs.count b xs.now }
@@ -209,4 +212,234 @@ pub fn percentile_of(h: &[u64], offset: usize, p: u8) -> Option<usize>
         Some(thr) => pos_percentile(h, offset, thr),
         None => None,
     }
+}
+
+fn gp_go(hs: &[Vec<u64>], offset: usize, p: u8) -> (u128, u128, u128)
+    ensures { result ≡ specs.gp-go offset p hs.now }
+    ensures bound_hit { result.0 ≤ specs.sum-lens hs.now }
+    ensures bound_miss { result.1 ≤ length hs.now }
+    ensures bound_cnt { result.2 ≤ length hs.now }
+    ensures bound_lens { specs.sum-lens hs.now ≤ length hs.now * 18446744073709551616 }
+{
+    match hs {
+        [] => (0, 0, 0),
+        [h, rest @ ..] => {
+            let (hs0, ms0, ct0) = gp_go(rest, offset, p);
+            if sum_u64(h.as_slice()) > 100 {
+                match percentile_of(h.as_slice(), offset, p) {
+                    Some(k) => (hs0 + (k as u128), ms0, ct0 + 1),
+                    None => (hs0, ms0 + 1, ct0 + 1),
+                }
+            } else {
+                (hs0, ms0, ct0)
+            }
+        }
+    }
+}
+
+/// Per base quality 的组内分位聚合：返回 (命中下标和, miss 数, 参与位置数)。
+/// 调用方算 (命中 − miss)/count，count=0 → NaN。
+pub fn group_percentile_parts(hs: &[Vec<u64>], offset: usize, p: u8) -> (u128, u128, u128)
+    ensures { result ≡ specs.gp-go offset p hs.now }
+{
+    gp_go(hs, offset, p)
+}
+
+fn gm_go(hs: &[Vec<u64>], offset: usize, acc: MaybeNan<f64>) -> (MaybeNan<f64>, u128)
+    ensures { result.0 ≡ (specs.gm-go offset acc hs.now).0 }
+    ensures { result.1 ≡ (specs.gm-go offset acc hs.now).1 }
+    ensures bound { result.1 ≤ length hs.now }
+{
+    match hs {
+        [] => (acc, 0),
+        [h, rest @ ..] => {
+            if sum_u64(h.as_slice()) > 0 {
+                let (wsum, cnt) = pos_mean_parts(h.as_slice(), offset);
+                let w: MaybeNan<f64> = FloatCast::<MaybeNan<f64>>::cast(wsum);
+                let c: MaybeNan<f64> = FloatCast::<MaybeNan<f64>>::cast(cnt);
+                let mean = w / c;
+                let (acc2, n) = gm_go(rest, offset, acc + mean);
+                (acc2, n + 1)
+            } else {
+                gm_go(rest, offset, acc)
+            }
+        }
+    }
+}
+
+/// Per base quality 的组内均值：返回 MaybeNan<f64>（0 个位置时 0.0）。
+pub fn group_mean_value(hs: &[Vec<u64>], offset: usize) -> MaybeNan<f64>
+    ensures { result ≡ specs.group-mean offset hs.now }
+{
+    let (total, cnt) = gm_go(hs, offset, MaybeNan::new(0.0));
+    if cnt > 0 {
+        total / FloatCast::<MaybeNan<f64>>::cast(cnt)
+    } else {
+        MaybeNan::new(0.0)
+    }
+}
+
+/// FastQC BaseGroup.makeLinearBaseGroups 的 interval 选择（result ∈ {2,5,10}·10^k）。
+pub fn linear_interval(max_len: usize) -> usize
+    ensures { result ≡ specs.linear-interval max_len }
+    ensures ge1 { 1 ≤ result }
+{
+    if max_len <= 9 {
+        return 1;
+    }
+    let n: u128 = (max_len - 9) as u128;
+    let mut level: usize = 0;
+    let mut mult: u128 = 1;
+    while level < 19 {
+        let c2: u128 = 2 * mult;
+        let g2: u128 = 9 + n / c2 + (if n % c2 != 0 { 1 } else { 0 });
+        if g2 < 75 {
+            return c2 as usize;
+        }
+        let c5: u128 = 5 * mult;
+        let g5: u128 = 9 + n / c5 + (if n % c5 != 0 { 1 } else { 0 });
+        if g5 < 75 {
+            return c5 as usize;
+        }
+        let c10: u128 = 10 * mult;
+        let g10: u128 = 9 + n / c10 + (if n % c10 != 0 { 1 } else { 0 });
+        if g10 < 75 {
+            return c10 as usize;
+        }
+        level += 1;
+        mult *= 10;
+    }
+    1
+}
+
+// ───────────────────────── 位置分组（BaseGroup.make*BaseGroups） ─────────────────────────
+
+fn singles_vec(max_len: usize) -> Vec<(usize, usize)>
+    ensures { result ≡ specs.singles-upto 1 max_len }
+{
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    if max_len == 0 {
+        return groups;
+    }
+    let mut p: usize = 1;
+    while p < max_len {
+        groups.push((p, p));
+        p += 1;
+    }
+    groups.push((max_len, max_len));
+    groups
+}
+
+fn exp_next_value(max_len: u128, s: u128, interval: u128) -> u128
+    requires { 1 ≤ interval }
+    requires { interval ≤ 500 }
+    ensures { result ≡ specs.exp-next max_len s interval }
+    ensures ge1 { 1 ≤ result }
+    ensures le500 { result ≤ 500 }
+{
+    if s == 10 && max_len > 75 {
+        5
+    } else if s == 50 && max_len > 200 {
+        10
+    } else if s == 100 && max_len > 300 {
+        50
+    } else if s == 500 && max_len > 1000 {
+        100
+    } else if s == 1000 && max_len > 2000 {
+        500
+    } else {
+        interval
+    }
+}
+
+fn exp_groups_vec(max_len: usize) -> Vec<(usize, usize)>
+    ensures { result ≡ specs.exp-groups max_len }
+{
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let ml: u128 = max_len as u128;
+    let mut starting: u128 = 1;
+    let mut interval: u128 = 1;
+    let mut fuel: u128 = ml + 1;
+    while starting <= ml {
+        let raw_end: u128 = starting + (interval - 1);
+        let end: u128 = if raw_end > ml { ml } else { raw_end };
+        groups.push((starting as usize, end as usize));
+        starting += interval;
+        interval = exp_next_value(ml, starting, interval);
+        fuel -= 1;
+    }
+    groups
+}
+
+fn lin_end_value(max_len: u128, interval: u128, start: u128) -> u128
+    requires { 1 ≤ interval }
+    requires { start ≤ max_len }
+    requires { max_len < 18446744073709551616 }
+    requires { interval < 18446744073709551616 }
+    ensures { result ≡ specs.lin-end max_len interval start }
+    ensures le { result ≤ max_len }
+{
+    let mut raw: u128 = start + interval - 1;
+    if start < 10 {
+        raw = start;
+    }
+    if start == 10 && interval > 10 {
+        raw = interval - 1;
+    }
+    let end: u128 = if raw > max_len { max_len } else { raw };
+    end
+}
+
+fn lin_next_start_value(max_len: u128, interval: u128, start: u128) -> u128
+    requires { 1 ≤ interval }
+    requires { start ≤ max_len }
+    requires { max_len < 18446744073709551616 }
+    requires { interval < 18446744073709551616 }
+    ensures { result ≡ specs.lin-next-start interval start }
+    ensures grows { start + 1 ≤ result }
+{
+    if start < 10 {
+        start + 1
+    } else if start == 10 && interval > 10 {
+        interval
+    } else {
+        start + interval
+    }
+}
+
+fn linear_groups_vec(max_len: usize) -> Vec<(usize, usize)>
+    ensures { result ≡ specs.linear-groups max_len }
+{
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let ml: u128 = max_len as u128;
+    let interval: u128 = linear_interval(max_len) as u128;
+    let mut start: u128 = 1;
+    let mut fuel: u128 = ml + 1;
+    while start <= ml {
+        let end: u128 = lin_end_value(ml, interval, start);
+        groups.push((start as usize, end as usize));
+        start = lin_next_start_value(ml, interval, start);
+        fuel -= 1;
+    }
+    groups
+}
+
+/// 返回 1-based 闭区间 (lower, upper)，与原版 BaseGroup 一致。
+/// mode: 0 = linear (default), 1 = --nogroup, 2 = --expgroup
+pub fn make_groups(max_len: usize, mode: u8) -> Vec<(usize, usize)>
+    ensures { result ≡ specs.make-groups-spec max_len mode }
+{
+    if max_len == 0 {
+        return Vec::new();
+    }
+    if mode == 1 {
+        return singles_vec(max_len);
+    }
+    if max_len <= 75 {
+        return singles_vec(max_len);
+    }
+    if mode == 2 {
+        return exp_groups_vec(max_len);
+    }
+    linear_groups_vec(max_len)
 }

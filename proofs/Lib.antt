@@ -9,14 +9,22 @@ from RattleGenerated.Prelude use
 from RattleGenerated.Prelude use ThisTarget
 from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal, core-sum_u64-loop-i-preserved-goal, core-sum_u64-returns-goal,
     core-median_length-loop-i-preserved-goal, core-median_length-returns-then-running-rank50-goal,
-    core-pos_percentile-returns-then-count-total-goal, core-pos_percentile-loop-j-preserved-goal
+    core-pos_percentile-returns-then-count-total-goal, core-pos_percentile-loop-j-preserved-goal,
+    core-gp_go-returns-clause-bound_hit-goal,
+    core-linear_interval-overflow_mul-c2-goal, core-linear_interval-cast-result-goal,
+    core-linear_interval-returns-then-g2-lt75-goal, core-linear_interval-returns-then-g5-lt75-goal,
+    core-linear_interval-returns-then-g10-lt75-goal, core-linear_interval-loop-level-preserved-goal,
+    core-exp_groups_vec-loop-starting-preserved-goal, core-exp_groups_vec-returns-goal,
+    core-linear_groups_vec-loop-start-preserved-goal, core-linear_groups_vec-returns-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.specs use count, sum, scan-threshold, percentile-of, pos-percentile, thr-of
+from Rattle.rtqc.specs use count, sum, scan-threshold, percentile-of, pos-percentile, thr-of, gp-go, sum-lens, p10, lin-count, lin-go, linear-interval, linear-groups, exp-groups, exp-groups-go, exp-next, lin-end, lin-next-start, linear-groups-go
 from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or, drop-eq-get_or-cons, get_or-drop, length-drop, drop-drop
-from std.Path use sym, ap, ◌∙◌
+from std.Path use sym, ap, subst, ◌∙◌
+from std.List use append_assoc, append-nil
+from native.Nat use mul_comm
 from std.Option use Option, none, some
-from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, leb-eq-false_iff
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 -- 计数不超过长度：proof by induction on the list
@@ -167,3 +175,495 @@ percentile_bound offset p h k e =
     ] e1
   | none ↦ λ e1. absurd (cc only e1)
   ]) e
+
+
+-- gp-go 的命中下标和不超过各直方图长度之和
+pub gp_go_bound : (offset p : ℕ) (hs : List (List ℕ)) → (gp-go offset p hs).0 ≤ sum-lens hs
+unfolding gp-go sum-lens
+gp_go_bound offset p [] = grind_qf
+gp_go_bound offset p (h ∷ hs) = grind (gp_go_bound offset p hs, percentile_bound offset p h)
+
+pub core-gp_go-returns-clause-bound_hit {𝓁} : core-gp_go-returns-clause-bound_hit-goal {𝓁}
+core-gp_go-returns-clause-bound_hit known = grind (gp_go_bound known.args.offset known.args.p known.args.hs.now)
+
+-- p10 正性与单调性
+pub p10_pos : (k : ℕ) → 1 ≤ p10 k
+unfolding p10
+p10_pos zero = grind_qf
+p10_pos (suc k) = grind only (p10_pos k)
+
+pub p10_mono : (b a : ℕ) → a ≤ b → p10 a ≤ p10 b
+unfolding p10
+p10_mono b zero h = grind_qf (p10_pos b)
+p10_mono zero (suc a) h = absurd (omega only h)
+p10_mono (suc b) (suc a) h = grind only (p10_mono b a (omega only h))
+
+pub p10_18 : p10 18 ≡ 1000000000000000000
+unfolding p10
+p10_18 = refl
+
+pub p10_le18 : (k : ℕ) → k ≤ 18 → p10 k ≤ 1000000000000000000
+p10_le18 k h = subst (λ n. p10 k ≤ n) (sym p10_18) (p10_mono 18 k h)
+
+-- lin-count 与实现中的 n = max_len - 9 形式
+pub lin_count_eq : (max_len c n : ℕ) → n ≡ max_len - 9
+    → lin-count max_len c ≡ 9 + n / c + cond (eqb (n % c) 0) 0 1
+unfolding lin-count
+lin_count_eq max_len c n hn =
+  ap (λ m. 9 + m / c + cond (eqb (m % c) 0) 0 1) (sym hn)
+
+pub lin_go_step : (max_len mult k : ℕ)
+    → lin-go max_len mult (suc k) ≡
+        cond (ltb (lin-count max_len (2 * mult)) 75) (2 * mult)
+          (cond (ltb (lin-count max_len (5 * mult)) 75) (5 * mult)
+            (cond (ltb (lin-count max_len (10 * mult)) 75) (10 * mult)
+              (lin-go max_len (10 * mult) k)))
+unfolding lin-go
+lin_go_step max_len mult k = refl
+
+pub add_one : (k : ℕ) → k + 1 ≡ suc k
+add_one k = omega only (k)
+
+pub p10_suc : (k : ℕ) → p10 (suc k) ≡ 10 * p10 k
+unfolding p10
+p10_suc k = refl
+
+pub core-linear_interval-overflow_mul-c2 {𝓁} : core-linear_interval-overflow_mul-c2-goal {𝓁}
+core-linear_interval-overflow_mul-c2 known =
+  let (le_inv, pos_inv, pow_inv, go_inv, n_inv) = known.loop-level.invariant in
+  let h18 : known.loop-level.level ≤ 18 = omega only (known.loop-level-test.is, le_inv) in
+  let hb = p10_le18 known.loop-level.level h18 in
+  omega only (pow_inv, hb)
+
+pub core-linear_interval-cast-result {𝓁} : core-linear_interval-cast-result-goal {𝓁}
+core-linear_interval-cast-result known =
+  let (le_inv, pos_inv, pow_inv, go_inv, n_inv) = known.loop-level.invariant in
+  let h18 : known.loop-level.level ≤ 18 = omega only (known.loop-level-test.is, le_inv) in
+  let hb = p10_le18 known.loop-level.level h18 in
+  omega only (pow_inv, hb, known.c2.is, known.wide_words.address_space)
+
+pub core-linear_interval-returns-then-g2-lt75 {𝓁} : core-linear_interval-returns-then-g2-lt75-goal {𝓁}
+core-linear_interval-returns-then-g2-lt75 known =
+  let (le_inv, pos_inv, pow_inv, go_inv, n_inv) = known.loop-level.invariant in
+  let g2_cond : known.g2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    elim known.if-n-ne0.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c2.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbf, way.value-is, known.g2.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c2.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbt, way.value-is, known.g2.is)
+    ] in
+  let lc_c2 : lin-count known.args.max_len known.c2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c2.result known.n.result known.n.is in
+  let lc_eq : lin-count known.args.max_len (2 * known.loop-level.mult) ≡ known.g2.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c2.is) ∙ lc_c2 ∙ sym g2_cond in
+  let hlt : lin-count known.args.max_len (2 * known.loop-level.mult) < 75 =
+    omega only (lc_eq, known.if-g2-lt75.is) in
+  let ltb_true : ltb (lin-count known.args.max_len (2 * known.loop-level.mult)) 75 ≡ true =
+    (ltb-eq-true_iff _ _).1 hlt in
+  let fuel : 19 - known.loop-level.level ≡ suc (18 - known.loop-level.level) =
+    omega only (known.loop-level-test.is, le_inv) in
+  let step = lin_go_step known.args.max_len known.loop-level.mult (18 - known.loop-level.level) in
+  let hit : lin-go known.args.max_len known.loop-level.mult (19 - known.loop-level.level)
+      ≡ 2 * known.loop-level.mult =
+    ap (λ k. lin-go known.args.max_len known.loop-level.mult k) fuel ∙ step ∙ grind only (ltb_true) in
+  let leb_false : leb known.args.max_len 9 ≡ false =
+    (leb-eq-false_iff known.args.max_len 9).1 known.if-max_len-le9.is in
+  -- linear-interval unfolds to lin-go max_len 1 19
+  grind only (known.loop-level.invariant, go_inv, hit, known.c2.is, leb_false)
+
+pub core-linear_interval-returns-then-g5-lt75 {𝓁} : core-linear_interval-returns-then-g5-lt75-goal {𝓁}
+core-linear_interval-returns-then-g5-lt75 known =
+  let (le_inv, pos_inv, pow_inv, go_inv, n_inv) = known.loop-level.invariant in
+  let g2_cond : known.g2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    elim known.if-n-ne0.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c2.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbf, way.value-is, known.g2.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c2.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbt, way.value-is, known.g2.is)
+    ] in
+  let lc_c2 : lin-count known.args.max_len known.c2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c2.result known.n.result known.n.is in
+  let lc2 : lin-count known.args.max_len (2 * known.loop-level.mult) ≡ known.g2.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c2.is) ∙ lc_c2 ∙ sym g2_cond in
+  let hge2 : 75 ≤ lin-count known.args.max_len (2 * known.loop-level.mult) =
+    omega only (lc2, known.if-g2-lt75.is) in
+  let ltb2_false : ltb (lin-count known.args.max_len (2 * known.loop-level.mult)) 75 ≡ false =
+    (ltb-eq-false_iff _ _).1 hge2 in
+  let g5_cond : known.g5.result ≡
+      9 + known.n.result / known.c5.result + cond (eqb (known.n.result % known.c5.result) 0) 0 1 =
+    elim known.if-n-ne0-2.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c5.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c5.result) 0).1 way.if-n-ne0-2.is in
+        grind only (eqbf, way.value-is, known.g5.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c5.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c5.result) 0).1 way.if-n-ne0-2.is in
+        grind only (eqbt, way.value-is, known.g5.is)
+    ] in
+  let lc_c5 : lin-count known.args.max_len known.c5.result ≡
+      9 + known.n.result / known.c5.result + cond (eqb (known.n.result % known.c5.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c5.result known.n.result known.n.is in
+  let lc5 : lin-count known.args.max_len (5 * known.loop-level.mult) ≡ known.g5.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c5.is) ∙ lc_c5 ∙ sym g5_cond in
+  let hlt5 : lin-count known.args.max_len (5 * known.loop-level.mult) < 75 =
+    omega only (lc5, known.if-g5-lt75.is) in
+  let ltb5_true : ltb (lin-count known.args.max_len (5 * known.loop-level.mult)) 75 ≡ true =
+    (ltb-eq-true_iff _ _).1 hlt5 in
+  let fuel : 19 - known.loop-level.level ≡ suc (18 - known.loop-level.level) =
+    omega only (known.loop-level-test.is, le_inv) in
+  let step = lin_go_step known.args.max_len known.loop-level.mult (18 - known.loop-level.level) in
+  let hit : lin-go known.args.max_len known.loop-level.mult (19 - known.loop-level.level)
+      ≡ 5 * known.loop-level.mult =
+    ap (λ k. lin-go known.args.max_len known.loop-level.mult k) fuel ∙ step
+      ∙ grind only (ltb2_false, ltb5_true) in
+  let leb_false : leb known.args.max_len 9 ≡ false =
+    (leb-eq-false_iff known.args.max_len 9).1 known.if-max_len-le9.is in
+  grind only (go_inv, hit, known.c5.is, leb_false)
+
+pub core-linear_interval-returns-then-g10-lt75 {𝓁} : core-linear_interval-returns-then-g10-lt75-goal {𝓁}
+core-linear_interval-returns-then-g10-lt75 known =
+  let (le_inv, pos_inv, pow_inv, go_inv, n_inv) = known.loop-level.invariant in
+  let g2_cond : known.g2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    elim known.if-n-ne0.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c2.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbf, way.value-is, known.g2.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c2.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbt, way.value-is, known.g2.is)
+    ] in
+  let lc_c2 : lin-count known.args.max_len known.c2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c2.result known.n.result known.n.is in
+  let lc2 : lin-count known.args.max_len (2 * known.loop-level.mult) ≡ known.g2.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c2.is) ∙ lc_c2 ∙ sym g2_cond in
+  let hge2 : 75 ≤ lin-count known.args.max_len (2 * known.loop-level.mult) =
+    omega only (lc2, known.if-g2-lt75.is) in
+  let ltb2_false : ltb (lin-count known.args.max_len (2 * known.loop-level.mult)) 75 ≡ false =
+    (ltb-eq-false_iff _ _).1 hge2 in
+  let g5_cond : known.g5.result ≡
+      9 + known.n.result / known.c5.result + cond (eqb (known.n.result % known.c5.result) 0) 0 1 =
+    elim known.if-n-ne0-2.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c5.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c5.result) 0).1 way.if-n-ne0-2.is in
+        grind only (eqbf, way.value-is, known.g5.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c5.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c5.result) 0).1 way.if-n-ne0-2.is in
+        grind only (eqbt, way.value-is, known.g5.is)
+    ] in
+  let lc_c5 : lin-count known.args.max_len known.c5.result ≡
+      9 + known.n.result / known.c5.result + cond (eqb (known.n.result % known.c5.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c5.result known.n.result known.n.is in
+  let lc5 : lin-count known.args.max_len (5 * known.loop-level.mult) ≡ known.g5.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c5.is) ∙ lc_c5 ∙ sym g5_cond in
+  let hge5 : 75 ≤ lin-count known.args.max_len (5 * known.loop-level.mult) =
+    omega only (lc5, known.if-g5-lt75.is) in
+  let ltb5_false : ltb (lin-count known.args.max_len (5 * known.loop-level.mult)) 75 ≡ false =
+    (ltb-eq-false_iff _ _).1 hge5 in
+  let g10_cond : known.g10.result ≡
+      9 + known.n.result / known.c10.result + cond (eqb (known.n.result % known.c10.result) 0) 0 1 =
+    elim known.if-n-ne0-3.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c10.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c10.result) 0).1 way.if-n-ne0-3.is in
+        grind only (eqbf, way.value-is, known.g10.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c10.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c10.result) 0).1 way.if-n-ne0-3.is in
+        grind only (eqbt, way.value-is, known.g10.is)
+    ] in
+  let lc_c10 : lin-count known.args.max_len known.c10.result ≡
+      9 + known.n.result / known.c10.result + cond (eqb (known.n.result % known.c10.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c10.result known.n.result known.n.is in
+  let lc10 : lin-count known.args.max_len (10 * known.loop-level.mult) ≡ known.g10.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c10.is) ∙ lc_c10 ∙ sym g10_cond in
+  let hlt10 : lin-count known.args.max_len (10 * known.loop-level.mult) < 75 =
+    omega only (lc10, known.if-g10-lt75.is) in
+  let ltb10_true : ltb (lin-count known.args.max_len (10 * known.loop-level.mult)) 75 ≡ true =
+    (ltb-eq-true_iff _ _).1 hlt10 in
+  let fuel : 19 - known.loop-level.level ≡ suc (18 - known.loop-level.level) =
+    omega only (known.loop-level-test.is, le_inv) in
+  let step = lin_go_step known.args.max_len known.loop-level.mult (18 - known.loop-level.level) in
+  let hit : lin-go known.args.max_len known.loop-level.mult (19 - known.loop-level.level)
+      ≡ 10 * known.loop-level.mult =
+    ap (λ k. lin-go known.args.max_len known.loop-level.mult k) fuel ∙ step
+      ∙ grind only (ltb2_false, ltb5_false, ltb10_true) in
+  let leb_false : leb known.args.max_len 9 ≡ false =
+    (leb-eq-false_iff known.args.max_len 9).1 known.if-max_len-le9.is in
+  grind only (go_inv, hit, known.c10.is, leb_false)
+
+pub core-linear_interval-loop-level-preserved {𝓁} : core-linear_interval-loop-level-preserved-goal {𝓁}
+core-linear_interval-loop-level-preserved known =
+  let (le_inv, pos_inv, pow_inv, go_inv, n_inv) = known.loop-level.invariant in
+  let g2_cond : known.g2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    elim known.if-n-ne0.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c2.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbf, way.value-is, known.g2.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c2.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c2.result) 0).1 way.if-n-ne0.is in
+        grind only (eqbt, way.value-is, known.g2.is)
+    ] in
+  let lc_c2 : lin-count known.args.max_len known.c2.result ≡
+      9 + known.n.result / known.c2.result + cond (eqb (known.n.result % known.c2.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c2.result known.n.result known.n.is in
+  let lc2 : lin-count known.args.max_len (2 * known.loop-level.mult) ≡ known.g2.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c2.is) ∙ lc_c2 ∙ sym g2_cond in
+  let hge2 : 75 ≤ lin-count known.args.max_len (2 * known.loop-level.mult) =
+    omega only (lc2, known.if-g2-lt75.is) in
+  let ltb2_false : ltb (lin-count known.args.max_len (2 * known.loop-level.mult)) 75 ≡ false =
+    (ltb-eq-false_iff _ _).1 hge2 in
+  let g5_cond : known.g5.result ≡
+      9 + known.n.result / known.c5.result + cond (eqb (known.n.result % known.c5.result) 0) 0 1 =
+    elim known.if-n-ne0-2.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c5.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c5.result) 0).1 way.if-n-ne0-2.is in
+        grind only (eqbf, way.value-is, known.g5.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c5.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c5.result) 0).1 way.if-n-ne0-2.is in
+        grind only (eqbt, way.value-is, known.g5.is)
+    ] in
+  let lc_c5 : lin-count known.args.max_len known.c5.result ≡
+      9 + known.n.result / known.c5.result + cond (eqb (known.n.result % known.c5.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c5.result known.n.result known.n.is in
+  let lc5 : lin-count known.args.max_len (5 * known.loop-level.mult) ≡ known.g5.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c5.is) ∙ lc_c5 ∙ sym g5_cond in
+  let hge5 : 75 ≤ lin-count known.args.max_len (5 * known.loop-level.mult) =
+    omega only (lc5, known.if-g5-lt75.is) in
+  let ltb5_false : ltb (lin-count known.args.max_len (5 * known.loop-level.mult)) 75 ≡ false =
+    (ltb-eq-false_iff _ _).1 hge5 in
+  let g10_cond : known.g10.result ≡
+      9 + known.n.result / known.c10.result + cond (eqb (known.n.result % known.c10.result) 0) 0 1 =
+    elim known.if-n-ne0-3.branch [
+    | inl way ↦
+        let eqbf : eqb (known.n.result % known.c10.result) 0 ≡ false =
+          (eqb-eq-false_iff (known.n.result % known.c10.result) 0).1 way.if-n-ne0-3.is in
+        grind only (eqbf, way.value-is, known.g10.is)
+    | inr way ↦
+        let eqbt : eqb (known.n.result % known.c10.result) 0 ≡ true =
+          (eqb-eq-true_iff (known.n.result % known.c10.result) 0).1 way.if-n-ne0-3.is in
+        grind only (eqbt, way.value-is, known.g10.is)
+    ] in
+  let lc_c10 : lin-count known.args.max_len known.c10.result ≡
+      9 + known.n.result / known.c10.result + cond (eqb (known.n.result % known.c10.result) 0) 0 1 =
+    lin_count_eq known.args.max_len known.c10.result known.n.result known.n.is in
+  let lc10 : lin-count known.args.max_len (10 * known.loop-level.mult) ≡ known.g10.result =
+    ap (λ x. lin-count known.args.max_len x) (sym known.c10.is) ∙ lc_c10 ∙ sym g10_cond in
+  let hge10 : 75 ≤ lin-count known.args.max_len (10 * known.loop-level.mult) =
+    omega only (lc10, known.if-g10-lt75.is) in
+  let ltb10_false : ltb (lin-count known.args.max_len (10 * known.loop-level.mult)) 75 ≡ false =
+    (ltb-eq-false_iff _ _).1 hge10 in
+  let fuel : 19 - known.loop-level.level ≡ suc (18 - known.loop-level.level) =
+    omega only (known.loop-level-test.is, le_inv) in
+  let step = lin_go_step known.args.max_len known.loop-level.mult (18 - known.loop-level.level) in
+  let hmiss : lin-go known.args.max_len known.loop-level.mult (19 - known.loop-level.level)
+      ≡ lin-go known.args.max_len (10 * known.loop-level.mult) (18 - known.loop-level.level) =
+    ap (λ k. lin-go known.args.max_len known.loop-level.mult k) fuel ∙ step
+      ∙ grind only (ltb2_false, ltb5_false, ltb10_false) in
+  let m_eq : known.mult.result ≡ 10 * known.loop-level.mult =
+    known.mult.is ∙ mul_comm known.loop-level.mult 10 in
+  let k_eq : 19 - known.level.result ≡ 18 - known.loop-level.level =
+    omega only (known.level.is, known.loop-level-test.is, le_inv) in
+  let go_new : lin-go known.args.max_len 1 19
+      ≡ lin-go known.args.max_len known.mult.result (19 - known.level.result) =
+    go_inv ∙ hmiss
+      ∙ ap (λ x. lin-go known.args.max_len x (18 - known.loop-level.level)) (sym m_eq)
+      ∙ ap (λ k. lin-go known.args.max_len known.mult.result k) (sym k_eq) in
+  let p_level : p10 known.level.result ≡ 10 * p10 known.loop-level.level =
+    ap p10 known.level.is ∙ ap p10 (add_one known.loop-level.level)
+      ∙ p10_suc known.loop-level.level in
+  let pow_new : known.mult.result ≡ p10 known.level.result =
+    known.mult.is ∙ mul_comm known.loop-level.mult 10
+      ∙ ap (λ x. 10 * x) pow_inv
+      ∙ sym p_level in
+  let le_new : known.level.result ≤ 19 =
+    omega only (known.level.is, known.loop-level-test.is, le_inv) in
+  let pos_new : 1 ≤ known.mult.result =
+    omega only (known.mult.is, pos_inv) in
+  (le_new, pos_new, pow_new, go_new, n_inv)
+
+pub exp_go_step : (max_len start interval k : ℕ)
+    → exp-groups-go max_len start interval (suc k) ≡
+        cond (leb start max_len)
+          ((start, cond (ltb max_len (start + interval - 1)) max_len (start + interval - 1))
+            ∷ exp-groups-go max_len (start + interval)
+                (exp-next max_len (start + interval) interval) k)
+          []
+unfolding exp-groups-go
+exp_go_step max_len start interval k = refl
+
+pub exp_go_none : (max_len start interval fuel : ℕ)
+    → max_len < start → exp-groups-go max_len start interval fuel ≡ []
+unfolding exp-groups-go
+exp_go_none max_len start interval zero h = refl
+exp_go_none max_len start interval (suc k) h =
+  let lf : leb start max_len ≡ false = (leb-eq-false_iff start max_len).1 h in
+  grind only (lf)
+
+pub core-exp_groups_vec-returns {𝓁} : core-exp_groups_vec-returns-goal {𝓁}
+core-exp_groups_vec-returns known =
+  let (p_start, p_int, le_int, sum_fuel, suffix) = known.loop-starting.invariant in
+  let hlt : known.ml.result < known.loop-starting.starting =
+    known.loop-starting-test.is in
+  let none = exp_go_none known.args.max_len known.loop-starting.starting
+      known.loop-starting.interval known.loop-starting.fuel
+      (omega only (hlt, known.ml.is)) in
+  let app_nil : known.loop-starting.groups ++ [] ≡ known.loop-starting.groups =
+    append-nil known.loop-starting.groups in
+  grind only (suffix, none, app_nil)
+
+pub core-exp_groups_vec-loop-starting-preserved {𝓁} : core-exp_groups_vec-loop-starting-preserved-goal {𝓁}
+core-exp_groups_vec-loop-starting-preserved known =
+  let (p_start, p_int, le_int, sum_fuel, suffix) = known.loop-starting.invariant in
+  let olds = known.loop-starting.starting in
+  let oldi = known.loop-starting.interval in
+  let oldf = known.loop-starting.fuel in
+  let oldg = known.loop-starting.groups in
+  let news = known.starting.result in
+  let newi = known.exp_next_value-interval.result in
+  let newf = known.fuel-2.result in
+  let newg = known.borrow-push.new in
+  let h_fuel_pos : 1 ≤ oldf =
+    omega only (sum_fuel, known.loop-starting-test.is, known.ml.is) in
+  let h_fuel_eq : oldf ≡ suc newf =
+    omega only (h_fuel_pos, known.fuel-2.is) in
+  let h_int : newi ≡ exp-next known.args.max_len news oldi =
+    known.exp_next_value-interval.ensures.value
+      ∙ ap (λ m. exp-next m known.starting.result oldi) known.ml.is in
+  let end_spec : ℕ = cond (ltb known.args.max_len (olds + oldi - 1)) known.args.max_len (olds + oldi - 1) in
+  let h_end : known.if-raw_end-ml.end ≡ end_spec =
+    elim known.if-raw_end-ml.branch [
+    | inl way ↦
+        let raw_eq : known.raw_end.result ≡ olds + oldi - 1 =
+          known.raw_end.is ∙ omega only (p_int) in
+        let hlt : known.args.max_len < olds + oldi - 1 =
+          omega only (way.if-raw_end-ml.is, raw_eq, known.ml.is) in
+        let ltbt : ltb known.args.max_len (olds + oldi - 1) ≡ true =
+          (ltb-eq-true_iff _ _).1 hlt in
+        grind only (way.end-is, ltbt, known.ml.is)
+    | inr way ↦
+        let raw_eq : known.raw_end.result ≡ olds + oldi - 1 =
+          known.raw_end.is ∙ omega only (p_int) in
+        let hle : olds + oldi - 1 ≤ known.args.max_len =
+          omega only (way.if-raw_end-ml.is, raw_eq, known.ml.is) in
+        let ltbf : ltb known.args.max_len (olds + oldi - 1) ≡ false =
+          (ltb-eq-false_iff _ _).1 hle in
+        grind only (way.end-is, ltbf, raw_eq)
+    ] in
+  let h_leb : leb olds known.args.max_len ≡ true =
+    (leb-eq-true_iff _ _).1 (omega only (known.loop-starting-test.is, known.ml.is)) in
+  let stepf : exp-groups-go known.args.max_len olds oldi oldf
+      ≡ (olds, end_spec) ∷ exp-groups-go known.args.max_len news newi newf =
+    ap (λ f. exp-groups-go known.args.max_len olds oldi f) h_fuel_eq
+      ∙ exp_go_step known.args.max_len olds oldi newf
+      ∙ grind only (h_leb, h_end, h_int, known.starting.is) in
+  let g0 : ℕ × ℕ = (olds, known.if-raw_end-ml.end) in
+  let push_eq : newg ≡ oldg ++ [ g0 ] =
+    known.push.ensures.value in
+  let tail = exp-groups-go known.args.max_len news newi newf in
+  let suf_new : newg ++ tail ≡ exp-groups known.args.max_len =
+    ap (λ xs. xs ++ tail) push_eq
+      ∙ append_assoc oldg [ g0 ] tail
+      ∙ grind only (h_end, stepf, suffix, append-nil oldg) in
+  (
+    omega only (p_start, known.starting.is),
+    known.exp_next_value-interval.ensures.ge1,
+    known.exp_next_value-interval.ensures.le500,
+    omega only (sum_fuel, known.starting.is, h_fuel_pos, known.fuel-2.is, p_int),
+    suf_new
+  )
+
+pub linear_go_step : (max_len interval start k : ℕ)
+    → linear-groups-go max_len interval start (suc k) ≡
+        cond (leb start max_len)
+          ((start, lin-end max_len interval start)
+            ∷ linear-groups-go max_len interval (lin-next-start interval start) k)
+          []
+unfolding linear-groups-go
+linear_go_step max_len interval start k = refl
+
+pub linear_go_none : (max_len interval start fuel : ℕ)
+    → max_len < start → linear-groups-go max_len interval start fuel ≡ []
+unfolding linear-groups-go
+linear_go_none max_len interval start zero h = refl
+linear_go_none max_len interval start (suc k) h =
+  let lf : leb start max_len ≡ false = (leb-eq-false_iff start max_len).1 h in
+  grind only (lf)
+
+pub core-linear_groups_vec-returns {𝓁} : core-linear_groups_vec-returns-goal {𝓁}
+core-linear_groups_vec-returns known =
+  let (p_int, p_start, sum_fuel, suffix) = known.loop-start.invariant in
+  let hlt : known.ml.result < known.loop-start.start =
+    known.loop-start-test.is in
+  let none = linear_go_none known.args.max_len known.interval.result
+      known.loop-start.start known.loop-start.fuel
+      (omega only (hlt, known.ml.is)) in
+  let app_nil : known.loop-start.groups ++ [] ≡ known.loop-start.groups =
+    append-nil known.loop-start.groups in
+  grind only (suffix, none, app_nil)
+
+pub core-linear_groups_vec-loop-start-preserved {𝓁} : core-linear_groups_vec-loop-start-preserved-goal {𝓁}
+core-linear_groups_vec-loop-start-preserved known =
+  let (p_int, p_start, sum_fuel, suffix) = known.loop-start.invariant in
+  let oldg = known.loop-start.groups in
+  let olds = known.loop-start.start in
+  let oldf = known.loop-start.fuel in
+  let iv = known.interval.result in
+  let news = known.lin_next_start_value-start.result in
+  let newf = known.fuel-2.result in
+  let newg = known.borrow-push.new in
+  let h_fuel_pos : 1 ≤ oldf =
+    omega only (sum_fuel, known.loop-start-test.is, known.ml.is) in
+  let h_fuel_eq : oldf ≡ suc newf =
+    omega only (h_fuel_pos, known.fuel-2.is) in
+  let h_end : known.lin_end_value-end.result ≡ lin-end known.args.max_len iv olds =
+    known.lin_end_value-end.ensures.value
+      ∙ ap (λ m. lin-end m iv olds) known.ml.is in
+  let h_next : news ≡ lin-next-start iv olds =
+    known.lin_next_start_value-start.ensures.value in
+  let h_grows : olds + 1 ≤ news =
+    known.lin_next_start_value-start.ensures.grows in
+  let h_leb : leb olds known.args.max_len ≡ true =
+    (leb-eq-true_iff _ _).1 (omega only (known.loop-start-test.is, known.ml.is)) in
+  let end_spec : ℕ = lin-end known.args.max_len iv olds in
+  let stepf : linear-groups-go known.args.max_len iv olds oldf
+      ≡ (olds, end_spec) ∷ linear-groups-go known.args.max_len iv news newf =
+    ap (λ f. linear-groups-go known.args.max_len iv olds f) h_fuel_eq
+      ∙ linear_go_step known.args.max_len iv olds newf
+      ∙ grind only (h_leb, h_end, h_next) in
+  let g0 : ℕ × ℕ = (olds, known.lin_end_value-end.result) in
+  let push_eq : newg ≡ oldg ++ [ g0 ] = known.push.ensures.value in
+  let tail = linear-groups-go known.args.max_len iv news newf in
+  let suf_new : newg ++ tail ≡ linear-groups known.args.max_len =
+    ap (λ xs. xs ++ tail) push_eq
+      ∙ append_assoc oldg [ g0 ] tail
+      ∙ grind only (h_end, stepf, suffix, append-nil oldg) in
+  (
+    p_int,
+    omega only (p_start, h_grows),
+    omega only (sum_fuel, h_grows, known.fuel-2.is, h_fuel_pos, known.ml.is),
+    suf_new
+  )
