@@ -127,9 +127,13 @@ impl BitReader {
 }
 
 struct Huff {
-    table: Vec<u16>,
+    primary: Vec<u32>,
+    sub: Vec<u32>,
+    p_bits: u32,
+    sub_bits: u32,
     max_bits: u32,
-    mask: u64,
+    p_mask: u64,
+    sub_mask: u64,
 }
 
 fn build_huff(lengths: &[u8]) -> Result<Huff, String> {
@@ -150,9 +154,16 @@ fn build_huff(lengths: &[u8]) -> Result<Huff, String> {
         i += 1;
     }
     if max_bits == 0 {
-        return Ok(Huff { table: vec![0u16; 1], max_bits: 0, mask: 0 });
+        return Ok(Huff {
+            primary: vec![0u32; 1],
+            sub: Vec::new(),
+            p_bits: 0,
+            sub_bits: 0,
+            max_bits: 0,
+            p_mask: 0,
+            sub_mask: 0,
+        });
     }
-    // Reject oversubscribed code length sets.
     let mut left: i32 = 1;
     let mut b = 1usize;
     while b <= 15 {
@@ -171,8 +182,14 @@ fn build_huff(lengths: &[u8]) -> Result<Huff, String> {
         next[bits] = code;
         bits += 1;
     }
-    let size = 1usize << max_bits;
-    let mut table = vec![0u16; size];
+    let p_bits = if max_bits < 10 { max_bits } else { 10 };
+    let sub_bits = if max_bits > p_bits { max_bits - p_bits } else { 0 };
+    let p_size = 1usize << p_bits;
+    let sub_size = 1usize << sub_bits;
+    let mut primary = vec![0u32; p_size];
+    let mut sub_off = vec![-1i32; p_size];
+    let mut sub: Vec<u32> = Vec::new();
+    let p_mask_usize = p_size - 1;
     let mut sym = 0usize;
     while sym < lengths.len() {
         let l = lengths[sym] as usize;
@@ -188,17 +205,47 @@ fn build_huff(lengths: &[u8]) -> Result<Huff, String> {
                 rev = (rev << 1) | ((c >> k) & 1);
                 k += 1;
             }
-            let step = 1usize << l;
-            let mut idx = rev as usize;
-            while idx < size {
-                table[idx] = ((l as u16) << 12) | (sym as u16);
-                idx += step;
+            let entry = ((l as u32) << 12) | (sym as u32);
+            if l <= p_bits {
+                let step = 1usize << l;
+                let mut idx = rev as usize;
+                while idx < p_size {
+                    primary[idx] = entry;
+                    idx += step;
+                }
+            } else {
+                let prefix = (rev as usize) & p_mask_usize;
+                let off: usize;
+                if sub_off[prefix] < 0 {
+                    off = sub.len();
+                    sub.resize(off + sub_size, 0);
+                    sub_off[prefix] = off as i32;
+                    primary[prefix] = 0x8000_0000u32 | (off as u32);
+                } else {
+                    off = sub_off[prefix] as usize;
+                }
+                let rem = l - p_bits;
+                let rem_mask = (1usize << rem) - 1;
+                let pat = ((rev as usize) >> p_bits) & rem_mask;
+                let step = 1usize << rem;
+                let mut idx = pat;
+                while idx < sub_size {
+                    sub[off + idx] = entry;
+                    idx += step;
+                }
             }
         }
         sym += 1;
     }
-    let mb = max_bits as u32;
-    Ok(Huff { table: table, max_bits: mb, mask: (1u64 << mb) - 1 })
+    Ok(Huff {
+        primary: primary,
+        sub: sub,
+        p_bits: p_bits as u32,
+        sub_bits: sub_bits as u32,
+        max_bits: max_bits as u32,
+        p_mask: (1u64 << p_bits) - 1,
+        sub_mask: if sub_bits > 0 { (1u64 << sub_bits) - 1 } else { 0 },
+    })
 }
 
 #[inline(always)]
@@ -207,15 +254,26 @@ fn decode_symbol(br: &mut BitReader, h: &Huff) -> Result<u16, String> {
         return Err(String::from("empty deflate huffman tree used"));
     }
     br.ensure_bits(h.max_bits);
-    let idx = (br.bitbuf & h.mask) as usize;
-    let entry = h.table[idx];
-    let len = (entry >> 12) as u32;
+    let pidx = (br.bitbuf & h.p_mask) as usize;
+    let pe = h.primary[pidx];
+    let mut len: u32;
+    let mut sym: u32;
+    if (pe & 0x8000_0000u32) != 0 {
+        let off = (pe & 0x7fff_ffffu32) as usize;
+        let sidx = ((br.bitbuf >> h.p_bits) & h.sub_mask) as usize;
+        let se = h.sub[off + sidx];
+        len = se >> 12;
+        sym = se & 0xfff;
+    } else {
+        len = pe >> 12;
+        sym = pe & 0xfff;
+    }
     if len == 0 || len > br.bitcnt {
         return Err(String::from("invalid deflate huffman code"));
     }
     br.bitbuf >>= len;
     br.bitcnt -= len;
-    Ok(entry & 0x0fff)
+    Ok(sym as u16)
 }
 
 struct GzDecoder {
@@ -256,7 +314,7 @@ impl GzDecoder {
             slice += 1;
         }
         GzDecoder {
-            out: Vec::with_capacity(CHUNK),
+            out: Vec::with_capacity(CHUNK + 258),
             window: vec![0u8; WINDOW],
             flushed: 0,
             crc: 0xffffffff,
@@ -344,7 +402,7 @@ impl GzDecoder {
         }
         self.flushed += n as u64;
         let chunk = std::mem::take(&mut self.out);
-        self.out = Vec::with_capacity(CHUNK);
+        self.out = Vec::with_capacity(CHUNK + 258);
         if tx.send((chunk, n)).is_err() {
             return Err(String::from("gzip output consumer closed"));
         }

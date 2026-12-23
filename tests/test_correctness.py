@@ -132,13 +132,70 @@ def main():
                    modules_only(os.path.join(op, "t_fastqc", "fastqc_data.txt")) ==
                    modules_only(os.path.join(og, "t_fastqc", "fastqc_data.txt")))
         ok &= check("streaming gzip output equals plain (multi-chunk)", same_gz)
-        # same >1MB plain file also exercises record-chunk parallel path
+        # same >1MB plain file also exercises record-chunk parallel paths
         o4 = os.path.join(gd, "o4"); os.mkdir(o4)
         r4 = run(["-t", "4", "--outdir", o4, pf])
+        o2 = os.path.join(gd, "o2"); os.mkdir(o2)
+        r2 = run(["-t", "2", "--outdir", o2, pf])
+        base_out = open(os.path.join(op, "t_fastqc", "fastqc_data.txt"), "rb").read()
         same_chunk = (rp.returncode == 0 and r4.returncode == 0 and
-                      open(os.path.join(op, "t_fastqc", "fastqc_data.txt"), "rb").read() ==
-                      open(os.path.join(o4, "t_fastqc", "fastqc_data.txt"), "rb").read())
+                      base_out == open(os.path.join(o4, "t_fastqc", "fastqc_data.txt"), "rb").read())
         ok &= check("record-chunk -t4 equals -t1 (>1MB plain)", same_chunk)
+        same_chunk2 = (rp.returncode == 0 and r2.returncode == 0 and
+                       base_out == open(os.path.join(o2, "t_fastqc", "fastqc_data.txt"), "rb").read())
+        ok &= check("record-chunk -t2 equals -t1 (>1MB plain)", same_chunk2)
+
+        # 6d. >50MB variable-length reads: multiple chunks + exact merge + error line numbers
+        big = os.path.join(root, "huge.fastq")
+        lens = [50, 100, 150, 250, 1000, 77, 333]
+        size = 0
+        idx = 0
+        with open(big, "w") as bf:
+            while size < 52_000_000:
+                L = lens[idx % len(lens)]
+                seq = ("ACGT" * (L // 4 + 1))[:L]
+                if idx % 100 == 0 and L >= 12:
+                    seq = "AGATCGGAAGAG" + seq[12:]
+                if idx % 37 == 0 and L >= 8:
+                    seq = seq[:5] + "NNN" + seq[8:]
+                q = chr(33 + 20 + (idx % 20)) * L
+                rec = "@SIM:1:FCX:1:%d:%d 1:N:0:AT\n%s\n+\n%s\n" % (1101 + idx % 3, idx, seq, q)
+                bf.write(rec)
+                size += len(rec)
+                idx += 1
+        hd = os.path.join(root, "huge_out"); os.mkdir(hd)
+        ho1 = os.path.join(hd, "h1"); os.mkdir(ho1)
+        ho4 = os.path.join(hd, "h4"); os.mkdir(ho4)
+        rh1 = run(["-t", "1", "--outdir", ho1, big], timeout=60)
+        rh4 = run(["-t", "4", "--outdir", ho4, big], timeout=60)
+        same_huge = (rh1.returncode == 0 and rh4.returncode == 0 and
+                     open(os.path.join(ho1, "huge_fastqc", "fastqc_data.txt"), "rb").read() ==
+                     open(os.path.join(ho4, "huge_fastqc", "fastqc_data.txt"), "rb").read())
+        ok &= check(">50MB variable-length -t4 equals -t1", same_huge)
+        # corrupt a midline in the second 16MB chunk; line number must match serial
+        with open(big, "r+b") as bf:
+            bf.seek(20_000_000)
+            window = bf.read(2_000_000)
+            rel = window.find(b"\n+\n")
+            bad_pos = 20_000_000 + rel + 1
+            bf.seek(bad_pos)
+            bf.write(b"X")
+        bad = os.path.join(hd, "bad.fastq")
+        shutil.copy(big, bad)
+        be1 = os.path.join(hd, "be1"); os.mkdir(be1)
+        be4 = os.path.join(hd, "be4"); os.mkdir(be4)
+        re1 = run(["-t", "1", "--outdir", be1, bad], timeout=60)
+        re4 = run(["-t", "4", "--outdir", be4, bad], timeout=60)
+        def last_line(proc):
+            lines = proc.stderr.decode().strip().split("\n")
+            for ln in reversed(lines):
+                if "Midline" in ln:
+                    return ln
+            return ""
+        same_err_line = (re1.returncode != 0 and re4.returncode != 0 and
+                         last_line(re1) == last_line(re4))
+        ok &= check("multi-chunk error line number matches -t1", same_err_line,
+                    last_line(re4)[-40:])
 
         # 6. lowercase input produces identical output to uppercase
         du = os.path.join(root, "iu"); os.mkdir(du)
