@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rtqc M4–M6 性能基准</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 24px 48px;
+    background: radial-gradient(1200px 600px at 15% -10%, #1b2a4a 0%, #0b1020 55%, #070a14 100%);
+    color: #e8edf7; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: clamp(24px, 3vw, 36px); margin: 0 0 8px; letter-spacing: .5px; }
+  .sub { color: #8fa2c4; margin-bottom: 26px; font-size: 14px; }
+  .grid { display: grid; gap: 20px; grid-template-columns: 1fr; }
+  .card {
+    background: linear-gradient(180deg, rgba(23,35,61,.92), rgba(14,22,40,.92));
+    border: 1px solid rgba(126,160,220,.18); border-radius: 18px;
+    padding: 18px 20px 14px; box-shadow: 0 18px 50px rgba(0,0,0,.35);
+  }
+  .card h2 { margin: 0 0 4px; font-size: 17px; font-weight: 650; }
+  .card .cap { color: #8fa2c4; font-size: 12.5px; margin-bottom: 10px; }
+  canvas { width: 100%; display: block; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; margin: 4px 0 8px; font-size: 12.5px; color: #b9c7e0; }
+  .legend i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  .badge { display: inline-block; margin-top: 18px; padding: 10px 14px; border-radius: 12px;
+    background: rgba(70,220,160,.09); border: 1px solid rgba(70,220,160,.25); color: #a8f0d0; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>rtqc · M4–M6 性能基准</h1>
+  <div class="sub">FastQC v0.13.0 兼容工具 · 98.25 GB 十文件套件（含 25kb 长读）· 冷盘的 wall-clock 吞吐 · 对照 FastQC-Rust v1.1.1 / Sequali 1.0.2</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>98.25 GB 十文件套件：吞吐对比</h2>
+      <div class="cap">左：单线程与 4 线程 wall 吞吐（MB/s）　右：每核吞吐（MB/s，wall / 线程数）</div>
+      <div class="legend">
+        <span><i style="background:#7c5cff"></i>rtqc</span>
+        <span><i style="background:#ffb648"></i>FastQC-Rust v1.1.1</span>
+        <span><i style="background:#ff5d8f"></i>Sequali 1.0.2</span>
+      </div>
+      <canvas id="chartMain" height="440"></canvas>
+    </div>
+
+    <div class="card">
+      <h2>1 GB 单文件稳定吞吐：短读 vs 长读</h2>
+      <div class="cap">短读 100bp / 长读 25kb；单线程 MB/s</div>
+      <div class="legend">
+        <span><i style="background:#7c5cff"></i>rtqc</span>
+        <span><i style="background:#ffb648"></i>FastQC-Rust v1.1.1</span>
+        <span><i style="background:#ff5d8f"></i>Sequali 1.0.2</span>
+      </div>
+      <canvas id="chartReads" height="330"></canvas>
+    </div>
+
+    <div class="card">
+      <h2>zlib 解压专项：Rattle zlib vs zlib-rs</h2>
+      <div class="cap">28.4 MB zlib → 53.1 MB 输出 · 输出吞吐 MB/s</div>
+      <canvas id="chartZlib" height="220"></canvas>
+    </div>
+  </div>
+
+  <div class="badge">✓ 98.25 GB 套件：rtqc 单线程 429.6 MB/s / 4 线程 458.3 MB/s（每核 114.6），均超过 FastQC-Rust 与 Sequali；1 GB 长读 460.6 MB/s；Rattle zlib 569.6 MB/s &gt; zlib-rs 493.5 MB/s</div>
+</div>
+
+<script>
+(function () {
+  const C = {
+    bg: 'rgba(0,0,0,0)',
+    grid: 'rgba(143,162,196,0.16)',
+    axis: 'rgba(143,162,196,0.38)',
+    text: '#c8d6ee',
+    muted: '#8296b8',
+    white: '#f2f6ff',
+    rtqc: ['#8d6bff', '#5ee0ff'],
+    rust: ['#ffc466', '#ff8a45'],
+    seq:  ['#ff6a9c', '#ff9e7a'],
+  };
+
+  function setup(canvas, cssHeight) {
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(320, rect.width);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(cssHeight * dpr);
+    canvas.style.height = cssHeight + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h: cssHeight };
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function gradient(ctx, y0, y1, pair) {
+    const g = ctx.createLinearGradient(0, y0, 0, y1);
+    g.addColorStop(0, pair[0]);
+    g.addColorStop(1, pair[1]);
+    return g;
+  }
+
+  function bar(ctx, x, y, w, h, pair, radius = 7) {
+    if (h <= 0.3) return;
+    ctx.save();
+    ctx.shadowColor = pair[0] + '55';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = gradient(ctx, y, y + h, pair);
+    roundRect(ctx, x, y, w, h, radius);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function label(ctx, text, x, y, size = 11.5, color = C.white, align = 'center', weight = 650) {
+    ctx.font = `${weight} ${size}px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x, y);
+  }
+
+  function drawGroupedBars(ctx, x, y, w, h, series, opts) {
+    const { max, yLabel, categories, groups, groupGap = 22, barGap = 5, showValues = true, valFmt = v => v.toFixed(1), gridCount = 5 } = opts;
+    const left = 54, top = 22, right = 12, bottom = 42;
+    const plotW = w - left - right;
+    const plotH = h - top - bottom;
+
+    // grid + y labels
+    ctx.strokeStyle = C.grid; ctx.lineWidth = 1;
+    ctx.fillStyle = C.muted;
+    for (let i = 0; i <= gridCount; i++) {
+      const yy = top + plotH - (plotH * i / gridCount);
+      ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(left + plotW, yy); ctx.stroke();
+      label(ctx, String(Math.round(max * i / gridCount)), left - 9, yy, 10.5, C.muted, 'right', 500);
+    }
+    label(ctx, yLabel, left - 40, top - 14, 10.5, C.muted, 'left', 500);
+
+    // x categories
+    const catW = plotW / categories.length;
+    categories.forEach((cat, ci) => {
+      const cx = left + catW * ci + catW / 2;
+      label(ctx, cat, cx, top + plotH + 20, 12, C.text, 'center', 600);
+    });
+
+    const barW = Math.min(46, (catW - groupGap - barGap * (groups.length - 1)) / groups.length);
+    const seriesW = barW * groups.length + barGap * (groups.length - 1);
+
+    categories.forEach((_, ci) => {
+      const gx = left + catW * ci + (catW - seriesW) / 2;
+      groups.forEach((g, gi) => {
+        const v = series[g.key][ci];
+        const bh = plotH * v / max;
+        const bx = gx + gi * (barW + barGap);
+        const by = top + plotH - bh;
+        bar(ctx, bx, by, barW, bh, g.colors, 7);
+        if (showValues) {
+          label(ctx, valFmt(v), bx + barW / 2, Math.max(top + 8, by - 11), 11.5, C.white, 'center', 700);
+        }
+      });
+    });
+
+    // baseline
+    ctx.strokeStyle = C.axis; ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(left, top + plotH); ctx.lineTo(left + plotW, top + plotH); ctx.stroke();
+  }
+
+  const data98 = {
+    wall: {
+      rtqc: [429.6, 458.3],
+      rust: [364.4, 438.8],
+      seq:  [280.9, 402.0],
+    },
+    perCore: {
+      rtqc: [429.6, 114.6],
+      rust: [364.4, 109.7],
+      seq:  [280.9, 40.2],
+    }
+  };
+
+  function drawMain() {
+    const canvas = document.getElementById('chartMain');
+    const { ctx, w, h } = setup(canvas, 440);
+    const split = w > 760 ? w * 0.56 : w;
+    const groups = [
+      { key: 'rtqc', colors: C.rtqc, name: 'rtqc' },
+      { key: 'rust', colors: C.rust, name: 'FastQC-Rust' },
+      { key: 'seq',  colors: C.seq,  name: 'Sequali' },
+    ];
+
+    if (w > 760) {
+      drawGroupedBars(ctx, 0, 0, split, h, data98.wall, {
+        max: 500, yLabel: 'MB/s', categories: ['单线程', '4 线程'], groups, showValues: true
+      });
+      const leftX = split + 4;
+      // separator
+      ctx.strokeStyle = C.grid; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(split, 18); ctx.lineTo(split, h - 30); ctx.stroke();
+      drawGroupedBars(ctx, leftX, 0, w - leftX, h, data98.perCore, {
+        max: 500, yLabel: 'MB/s · per core', categories: ['单线程', '多线程/核'], groups, showValues: true
+      });
+    } else {
+      drawGroupedBars(ctx, 0, 0, w, h * 0.5, data98.wall, {
+        max: 500, yLabel: 'MB/s', categories: ['单线程', '4 线程'], groups, showValues: true
+      });
+      ctx.save(); ctx.translate(0, h * 0.5);
+      drawGroupedBars(ctx, 0, 0, w, h * 0.5, data98.perCore, {
+        max: 500, yLabel: 'per-core MB/s', categories: ['单线程', '多线程/核'], groups, showValues: true
+      });
+      ctx.restore();
+    }
+  }
+
+  const dataReads = {
+    rtqc: [560.3, 460.6],
+    rust: [331.7, 400.9],
+    seq:  [353.2, 291.6],
+  };
+
+  function drawReads() {
+    const canvas = document.getElementById('chartReads');
+    const { ctx, w, h } = setup(canvas, 330);
+    const groups = [
+      { key: 'rtqc', colors: C.rtqc, name: 'rtqc' },
+      { key: 'rust', colors: C.rust, name: 'FastQC-Rust' },
+      { key: 'seq',  colors: C.seq,  name: 'Sequali' },
+    ];
+    drawGroupedBars(ctx, 0, 0, w, h, dataReads, {
+      max: 600, yLabel: 'MB/s', categories: ['短读（100bp）', '长读（25kb）'], groups, showValues: true
+    });
+  }
+
+  const dataZlib = { rattle: [569.6], zlibrs: [493.5] };
+
+  function drawZlib() {
+    const canvas = document.getElementById('chartZlib');
+    const { ctx, w, h } = setup(canvas, 220);
+    const left = 150, top = 22, right = 80, bottom = 28;
+    const plotW = w - left - right;
+    const max = 650;
+    const rows = [
+      { name: 'Rattle zlib', v: 569.6, colors: C.rtqc },
+      { name: 'zlib-rs 0.6.6', v: 493.5, colors: C.rust },
+    ];
+    const rowH = (h - top - bottom) / rows.length;
+    const barH = Math.min(34, rowH * 0.56);
+
+    ctx.strokeStyle = C.grid;
+    for (let i = 0; i <= 4; i++) {
+      const x = left + plotW * i / 4;
+      ctx.beginPath(); ctx.moveTo(x, top - 4); ctx.lineTo(x, h - bottom); ctx.stroke();
+      label(ctx, String(Math.round(max * i / 4)), x, h - bottom + 14, 10.5, C.muted, 'center', 500);
+    }
+    rows.forEach((r, i) => {
+      const cy = top + rowH * (i + 0.5);
+      label(ctx, r.name, left - 14, cy - 4, 13, C.white, 'right', 650);
+      label(ctx, '输出吞吐', left - 14, cy + 13, 10.5, C.muted, 'right', 500);
+      const bw = plotW * r.v / max;
+      bar(ctx, left, cy - barH / 2, bw, barH, r.colors, 8);
+      label(ctx, r.v.toFixed(1) + ' MB/s', left + bw + 10, cy, 12.5, C.white, 'left', 700);
+    });
+    // delta badge
+    ctx.fillStyle = 'rgba(94,224,255,.12)';
+    roundRect(ctx, w - 132, 10, 118, 26, 13); ctx.fill();
+    label(ctx, '+15.4% faster', w - 73, 23, 11.5, '#9ceeff', 'center', 650);
+  }
+
+  function render() {
+    drawMain();
+    drawReads();
+    drawZlib();
+  }
+  window.addEventListener('resize', render);
+  render();
+})();
+</script>
+</body>
+</html>
