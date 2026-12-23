@@ -14,7 +14,7 @@ local_path_override(
 # rules_rust reads only the root module's settings, and rattle registers its Rust toolchain as
 # a dev dependency, so as the root module we register the same toolchain that Rattle's build
 # uses for `@antt_src//:antt` (see rattle/MODULE.bazel).
-bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_rust", version = "0.76.2")
 
 # Override the transitive protobuf (rules_rust's pin) to the latest release.
 bazel_dep(name = "protobuf", version = "37.1")
