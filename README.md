@@ -13,8 +13,16 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | **M1** | **算法规约：12 模块算法、阈值、输出格式、边界语义的源码级核对** | ✅ 完成 |
-| M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | 待开工 |
+| M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | 🚧 进行中：6 模块已实现，黄金测试 7/7 逐字节一致（`tests/compare_golden.py`）；待做：stdin、错误路径、规约/证明迁移 |
 | M3–M6 | 二期模块、哈希模块、gzip、多文件与性能（目标：超过 FastQC-Rust v1.1） | 规划中 |
+
+### 本地运行 / 测试
+
+```sh
+bazel build //:rtqc                     # 编译 + 证明检查
+./bazel-bin/rtqc tests/fastq/smoke.fastq  # 输出到 ./smoke_fastqc/{fastqc_data.txt,summary.txt}
+python3 tests/compare_golden.py         # 与 FastQC v0.13.0 黄金输出逐字节比对
+```
 
 ## 文档
 

@@ -1,0 +1,11 @@
+PASS	Basic Statistics	casava.fastq
+WARN	Per base sequence quality	casava.fastq
+WARN	Per tile sequence quality	casava.fastq
+PASS	Per sequence quality scores	casava.fastq
+PASS	Per base sequence content	casava.fastq
+PASS	Per sequence GC content	casava.fastq
+PASS	Per base N content	casava.fastq
+PASS	Sequence Length Distribution	casava.fastq
+PASS	Sequence Duplication Levels	casava.fastq
+PASS	Overrepresented sequences	casava.fastq
+PASS	Adapter Content	casava.fastq

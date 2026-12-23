@@ -1,0 +1,10 @@
+PASS	Basic Statistics	onebase.fastq
+PASS	Per base sequence quality	onebase.fastq
+PASS	Per sequence quality scores	onebase.fastq
+FAIL	Per base sequence content	onebase.fastq
+FAIL	Per sequence GC content	onebase.fastq
+PASS	Per base N content	onebase.fastq
+PASS	Sequence Length Distribution	onebase.fastq
+PASS	Sequence Duplication Levels	onebase.fastq
+FAIL	Overrepresented sequences	onebase.fastq
+WARN	Adapter Content	onebase.fastq

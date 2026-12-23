@@ -1,0 +1,10 @@
+PASS	Basic Statistics	single.fastq
+PASS	Per base sequence quality	single.fastq
+PASS	Per sequence quality scores	single.fastq
+FAIL	Per base sequence content	single.fastq
+FAIL	Per sequence GC content	single.fastq
+PASS	Per base N content	single.fastq
+PASS	Sequence Length Distribution	single.fastq
+PASS	Sequence Duplication Levels	single.fastq
+FAIL	Overrepresented sequences	single.fastq
+WARN	Adapter Content	single.fastq

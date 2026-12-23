@@ -1,0 +1,10 @@
+PASS	Basic Statistics	smoke.fastq
+FAIL	Per base sequence quality	smoke.fastq
+WARN	Per sequence quality scores	smoke.fastq
+PASS	Per base sequence content	smoke.fastq
+WARN	Per sequence GC content	smoke.fastq
+PASS	Per base N content	smoke.fastq
+WARN	Sequence Length Distribution	smoke.fastq
+PASS	Sequence Duplication Levels	smoke.fastq
+PASS	Overrepresented sequences	smoke.fastq
+PASS	Adapter Content	smoke.fastq

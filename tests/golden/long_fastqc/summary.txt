@@ -1,0 +1,10 @@
+PASS	Basic Statistics	long.fastq
+WARN	Per base sequence quality	long.fastq
+WARN	Per sequence quality scores	long.fastq
+FAIL	Per base sequence content	long.fastq
+PASS	Per sequence GC content	long.fastq
+PASS	Per base N content	long.fastq
+WARN	Sequence Length Distribution	long.fastq
+PASS	Sequence Duplication Levels	long.fastq
+WARN	Overrepresented sequences	long.fastq
+PASS	Adapter Content	long.fastq

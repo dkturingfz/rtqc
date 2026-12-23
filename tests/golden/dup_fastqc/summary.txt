@@ -1,0 +1,10 @@
+PASS	Basic Statistics	dup.fastq
+PASS	Per base sequence quality	dup.fastq
+PASS	Per sequence quality scores	dup.fastq
+WARN	Per base sequence content	dup.fastq
+WARN	Per sequence GC content	dup.fastq
+PASS	Per base N content	dup.fastq
+WARN	Sequence Length Distribution	dup.fastq
+FAIL	Sequence Duplication Levels	dup.fastq
+FAIL	Overrepresented sequences	dup.fastq
+PASS	Adapter Content	dup.fastq

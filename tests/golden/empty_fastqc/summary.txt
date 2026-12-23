@@ -1,0 +1,8 @@
+PASS	Basic Statistics	empty.fastq
+PASS	Per base sequence content	empty.fastq
+PASS	Per sequence GC content	empty.fastq
+PASS	Per base N content	empty.fastq
+PASS	Sequence Length Distribution	empty.fastq
+PASS	Sequence Duplication Levels	empty.fastq
+PASS	Overrepresented sequences	empty.fastq
+WARN	Adapter Content	empty.fastq
