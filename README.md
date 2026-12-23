@@ -52,3 +52,7 @@ proofs/      AnTT 证明（default_tactic / Invariants）
 tests/       黄金数据 + 与原版 diff 脚本
 docs/        设计文档与模块规约
 ```
+
+## License
+
+rtqc is licensed under the [GNU General Public License v3.0](LICENSE).
