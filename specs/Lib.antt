@@ -151,3 +151,18 @@ wsum-bound i = cond (ltb i 150) ((150 - i) * 150 * 18446744073709551616) 0
 
 abbrev pub acount-bound : (i : ℕ) → ℕ
 acount-bound i = cond (ltb i 150) ((150 - i) * 18446744073709551616) 0
+
+-- 分位阈值 floor(sum*p/100) 的常量分支版（p ∈ {10,25,50,75,90}）
+abbrev pub thr-of : (s p : ℕ) → Option ℕ
+thr-of s p =
+  cond (eqb p 10) (some (s / 10))
+  (cond (eqb p 25) (some (s / 4))
+  (cond (eqb p 50) (some (s / 2))
+  (cond (eqb p 75) (some ((s / 4) * 3 + ((s % 4) * 3) / 4))
+  (cond (eqb p 90) (some ((s / 10) * 9 + ((s % 10) * 9) / 10))
+  none))))
+
+-- 给定 p 的单位置分位（阈值来自 thr-of）
+abbrev pub percentile-of : (offset p : ℕ) → List ℕ → Option ℕ
+percentile-of offset p h =
+  elim (thr-of (sum h) p) [ some t ↦ pos-percentile t offset h | none ↦ none ]

@@ -186,3 +186,27 @@ pub fn pos_mean_parts(h: &[u64], offset: usize) -> (u128, u128)
 {
     (wsum_go(h, 0, offset), acount_go(h, 0, offset))
 }
+
+/// 给定 p（仅支持 FastQC 用的 10/25/50/75/90）的单位置分位。
+pub fn percentile_of(h: &[u64], offset: usize, p: u8) -> Option<usize>
+    ensures { result ≡ specs.percentile-of offset p h.now }
+{
+    let s = sum_u64(h);
+    let t: Option<u128> = if p == 10 {
+        Some(s / 10)
+    } else if p == 25 {
+        Some(s / 4)
+    } else if p == 50 {
+        Some(s / 2)
+    } else if p == 75 {
+        Some((s / 4) * 3 + ((s % 4) * 3) / 4)
+    } else if p == 90 {
+        Some((s / 10) * 9 + ((s % 10) * 9) / 10)
+    } else {
+        None
+    };
+    match t {
+        Some(thr) => pos_percentile(h, offset, thr),
+        None => None,
+    }
+}
