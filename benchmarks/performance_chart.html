@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rtqc M4–M6 性能基准</title>
+<title>rtqc 性能基准</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -28,23 +28,31 @@
   .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
   canvas { width: 100%; display: block; }
   .badge { margin-top: 14px; color: #475569; font-size: 12.5px; line-height: 1.7; }
+  .ratios { margin: 8px 0 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #475569; }
+  .ratio-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+  .ratio-cat { color: #64748b; min-width: 74px; }
+  .ratio-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .ratio-item i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .ratio-item b { color: #0f172a; font-weight: 650; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>rtqc · M4–M6 性能基准</h1>
+  <h1>rtqc · 性能基准</h1>
   <div class="sub">用时间对比：柱子越短越快 · 98.25 GB 十文件套件（含长读）· 冷盘 · 对照 FastQC-Rust v1.1.1 / Sequali 1.0.2</div>
 
   <div class="grid">
     <div class="card">
       <h2>98.25 GB 十文件套件：运行时间</h2>
-      <div class="cap">秒（越短越好）· 多线程口径：rtqc/FastQC-Rust 为 4 线程，Sequali 为 10 文件并行。Java FastQC 未跑 98GB（耗时过长），另见下方 531MB 全工具对比</div>
+      <div class="cap">秒（越短越好）· 多线程口径：rtqc/FastQC-Rust 为 4 线程，Sequali 为 10 文件并行 · * Java FastQC 为基于 1GB 实测吞吐的估算（未全量跑 98GB）</div>
       <div class="legend">
         <span><i style="background:#2563eb"></i>rtqc</span>
         <span><i style="background:#f59e0b"></i>FastQC-Rust v1.1.1</span>
         <span><i style="background:#e11d48"></i>Sequali 1.0.2</span>
+        <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0*</span>
       </div>
       <canvas id="chartMain" height="350"></canvas>
+      <div class="ratios" id="ratiosMain"></div>
     </div>
 
     <div class="card">
@@ -57,6 +65,7 @@
         <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0</span>
       </div>
       <canvas id="chartReads" height="330"></canvas>
+      <div class="ratios" id="ratiosReads"></div>
     </div>
 
     <div class="card">
@@ -69,12 +78,14 @@
         <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0</span>
       </div>
       <canvas id="chart531" height="330"></canvas>
+      <div class="ratios" id="ratios531"></div>
     </div>
 
     <div class="card">
       <h2>zlib 解压专项：运行时间</h2>
       <div class="cap">28.4 MB zlib → 53.1 MB 输出 · 秒（越短越好）</div>
       <canvas id="chartZlib" height="170"></canvas>
+      <div class="ratios" id="ratiosZlib"></div>
     </div>
   </div>
 
@@ -82,8 +93,8 @@
     98.25 GB 套件：rtqc 228.7s（单线程）/ 214.4s（4 线程）&nbsp;·&nbsp;
     FastQC-Rust 269.6s / 223.9s&nbsp;·&nbsp; Sequali 349.8s / 244.4s。<br>
     1 GB 长读：rtqc 2.17s &lt; FastQC-Rust 2.50s &lt; Sequali 3.43s &lt; FastQC(Java) 19.1s。<br>
-    531 MB 套件：rtqc 1.07s / 0.44s，FastQC-Rust 2.03s / 0.71s，Sequali 11.93s / 1.42s，FastQC(Java) 16.14s / 6.14s。
-    zlib：Rattle 0.093s &lt; zlib-rs 0.108s。
+    531 MB 套件：rtqc 1.07s / 0.44s，FastQC-Rust 2.03s / 0.71s，Sequali 11.93s / 1.42s，FastQC(Java) 16.14s / 6.14s。<br>
+    98GB 的 Java FastQC 条为估算（≈1553.9s / ≈930.8s）：由 1GB 短/长读实测吞吐外推并考虑 4 线程加速，未直接跑满 98GB。zlib：Rattle 0.093s &lt; zlib-rs 0.108s。
   </div>
 </div>
 
@@ -168,12 +179,25 @@
         const bh = Math.max(1, plotH * v / max);
         const x = startX + gi * (barW + gap);
         const y = top + plotH - bh;
+        const approx = opts.approx && opts.approx.indexOf(g.key) >= 0;
 
+        ctx.save();
+        ctx.globalAlpha = approx ? 0.45 : 1;
         ctx.fillStyle = g.color;
         roundRect(ctx, x, y, barW, bh, 5);
         ctx.fill();
+        ctx.restore();
+        if (approx) {
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = g.color;
+          ctx.lineWidth = 1.2;
+          roundRect(ctx, x, y, barW, bh, 5);
+          ctx.stroke();
+          ctx.restore();
+        }
 
-        text(ctx, opts.fmt(v), x + barW / 2, y - 13, 11.5, '#0f172a', 'center', 650);
+        text(ctx, (approx ? '~' : '') + opts.fmt(v), x + barW / 2, y - 13, 11.5, '#0f172a', 'center', 650);
       });
     });
 
@@ -190,8 +214,9 @@
         rtqc: [228.7, 214.4],
         rust: [269.6, 223.9],
         seq:  [349.8, 244.4],
+        java: [1553.9, 930.8],
       },
-      { max: 400, ticks: 4, fmt: v => v.toFixed(1) + 's' }
+      { max: 1600, ticks: 4, fmt: v => v.toFixed(0) + 's', approx: ['java'] }
     );
   }
 
@@ -204,7 +229,7 @@
         seq:  [2.859, 3.430],
         java: [15.1, 19.1],
       },
-      { max: 20, ticks: 4, fmt: v => v.toFixed(2) + 's' }
+      { max: 20, ticks: 4, fmt: v => (v < 5 ? v.toFixed(2) : v.toFixed(1)) + 's' }
     );
   }
 
@@ -217,7 +242,7 @@
         seq:  [11.932, 1.420],
         java: [16.140, 6.136],
       },
-      { max: 18, ticks: 3, fmt: v => v.toFixed(2) + 's' }
+      { max: 18, ticks: 3, fmt: v => (v < 5 ? v.toFixed(2) : v.toFixed(1)) + 's' }
     );
   }
 
@@ -251,11 +276,63 @@
     });
   }
 
+  const toolMeta = [
+    { key: 'rtqc', name: 'rtqc', color: palette.rtqc },
+    { key: 'rust', name: 'FastQC-Rust', color: palette.rust },
+    { key: 'seq',  name: 'Sequali', color: palette.seq },
+    { key: 'java', name: 'FastQC (Java)', color: palette.java },
+  ];
+
+  function drawRatios(elId, categories, series) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    const base = series.rtqc;
+    let html = '';
+    categories.forEach((cat, ci) => {
+      html += '<div class="ratio-line"><span class="ratio-cat">' + cat + '</span>';
+      toolMeta.forEach(t => {
+        if (!series[t.key]) return;
+        const ratio = series[t.key][ci] / base[ci];
+        const approx = t.key === 'java' && elId === 'ratiosMain' ? '~' : '';
+        const star = t.key === 'java' && elId === 'ratiosMain' ? '*' : '';
+        html += '<span class="ratio-item"><i style="background:' + t.color + '"></i>' +
+                t.name + star + ' <b>' + approx + ratio.toFixed(2) + '×</b></span>';
+      });
+      html += '</div>';
+    });
+    el.innerHTML = html;
+  }
+
   function render() {
     drawMain();
     drawReads();
     draw531();
     drawZlib();
+    drawRatios('ratiosMain', ['单线程', '多线程并行'], {
+      rtqc: [228.7, 214.4],
+      rust: [269.62, 223.93],
+      seq:  [349.8, 244.36],
+      java: [1553.9, 930.8],
+    });
+    drawRatios('ratiosReads', ['短读（100bp）', '长读（25kb）'], {
+      rtqc: [1.802, 2.172],
+      rust: [3.044, 2.495],
+      seq:  [2.859, 3.430],
+      java: [15.1, 19.1],
+    });
+    drawRatios('ratios531', ['单线程', '多线程并行'], {
+      rtqc: [1.070, 0.443],
+      rust: [2.034, 0.708],
+      seq:  [11.932, 1.420],
+      java: [16.140, 6.136],
+    });
+    const zr = document.getElementById('ratiosZlib');
+    if (zr) {
+      zr.innerHTML = '<div class="ratio-line"><span class="ratio-cat">相对 Rattle zlib</span>' +
+        '<span class="ratio-item"><i style="background:' + palette.rtqc + '"></i>Rattle zlib <b>1.00×</b></span>' +
+        '<span class="ratio-item"><i style="background:' + palette.rust + '"></i>zlib-rs 0.6.6 <b>' +
+        (0.108 / 0.093).toFixed(2) + '×</b></span></div>';
+    }
   }
   window.addEventListener('resize', render);
   render();
