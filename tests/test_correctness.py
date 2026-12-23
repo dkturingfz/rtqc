@@ -197,6 +197,28 @@ def main():
         ok &= check("multi-chunk error line number matches -t1", same_err_line,
                     last_line(re4)[-40:])
 
+        # 6d. blank lines between records / trailing blank lines do not force serial fallback
+        b1 = os.path.join(root, "blanks"); os.mkdir(b1)
+        bf = os.path.join(b1, "blanks.fastq")
+        lines = raw.decode().splitlines()
+        bl = []
+        for rep in range(8):
+            for i in range(0, len(lines), 4):
+                bl.extend(lines[i:i + 4])
+                if (i // 4) % 50 == 0:
+                    bl.append("")
+            bl.append("")
+        bl.append("")
+        open(bf, "w").write("\n".join(bl) + "\n")
+        bo1 = os.path.join(b1, "b1"); os.mkdir(bo1)
+        bo4 = os.path.join(b1, "b4"); os.mkdir(bo4)
+        rb1 = run(["-t", "1", "--outdir", bo1, bf], timeout=60)
+        rb4 = run(["-t", "4", "--outdir", bo4, bf], timeout=60)
+        same_blanks = (rb1.returncode == 0 and rb4.returncode == 0 and
+                       open(os.path.join(bo1, "blanks_fastqc", "fastqc_data.txt"), "rb").read() ==
+                       open(os.path.join(bo4, "blanks_fastqc", "fastqc_data.txt"), "rb").read())
+        ok &= check("blank lines between records -t4 equals -t1", same_blanks)
+
         # 6. lowercase input produces identical output to uppercase
         du = os.path.join(root, "iu"); os.mkdir(du)
         dl = os.path.join(root, "il"); os.mkdir(dl)

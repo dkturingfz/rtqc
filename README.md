@@ -33,7 +33,7 @@ python3 tests/test_correctness.py       # 边界/错误路径回归（CRC、死�
 - `MODULE.bazel` 默认把 Rattle 当作同级目录 `../rattle-main/rattle`（即 `your-work/rattle-main/rattle` 与 `your-work/rtqc`）。
 - 若 Rattle 在其他路径，不需要改仓库文件，直接覆盖仓库：
   ```sh
-  bazel build //:rtqc --override_repository=rattle=/path/to/rattle
+  bazel build //:rtqc --override_module=rattle=/path/to/rattle
   ```
 - `.bazelrc` 中的本地 distdir / downloader 路径均使用 `%workspace%`，不依赖固定用户名路径。
 

@@ -2800,6 +2800,7 @@ struct ChunkReader {
     line_no: u64,
     cur_start_line: u64,
     line_has: bool,
+    record_line: u8,
     target: usize,
     done: bool,
 }
@@ -2816,6 +2817,7 @@ impl ChunkReader {
             line_no: 0,
             cur_start_line: 0,
             line_has: false,
+            record_line: 0,
             target: target,
             done: false,
         }
@@ -2831,21 +2833,27 @@ impl ChunkReader {
                 let p = self.raw_pos;
                 let j = find_newline(self.raw.as_slice(), p);
                 if j < n {
-                    if !self.line_has && (j == p || (j == p + 1 && self.raw[p] == b'\r')) {
-                        self.done = true;
-                        return Err(());
-                    }
-                    self.line_no += 1;
+                    let empty_line = !self.line_has
+                        && (j == p || (j == p + 1 && self.raw[p] == b'\r'));
                     let endj = j + 1;
                     self.cur.extend_from_slice(&self.raw[p..endj]);
                     self.raw_pos = endj;
                     self.line_has = false;
-                    if self.line_no % 4 == 0 && self.cur.len() >= self.target {
-                        let chunk = std::mem::take(&mut self.cur);
-                        self.cur = Vec::with_capacity(self.target + 65536);
-                        let start = self.cur_start_line;
-                        self.cur_start_line = self.line_no;
-                        return Ok(Some((chunk, start)));
+                    self.line_no += 1;
+                    if empty_line && self.record_line == 0 {
+                        // Blank lines between records: count file line but not one of the 4 record lines.
+                        continue;
+                    }
+                    self.record_line += 1;
+                    if self.record_line == 4 {
+                        self.record_line = 0;
+                        if self.cur.len() >= self.target {
+                            let chunk = std::mem::take(&mut self.cur);
+                            self.cur = Vec::with_capacity(self.target + 65536);
+                            let start = self.cur_start_line;
+                            self.cur_start_line = self.line_no;
+                            return Ok(Some((chunk, start)));
+                        }
                     }
                 } else {
                     let mut has = false;
@@ -2867,12 +2875,12 @@ impl ChunkReader {
                 if self.eof {
                     if self.line_has {
                         self.line_no += 1;
-                        if self.line_no % 4 != 0 {
-                            self.done = true;
-                            return Err(());
+                        self.record_line += 1;
+                        if self.record_line == 4 {
+                            self.record_line = 0;
                         }
                     }
-                    if self.line_no == 0 || self.line_no % 4 != 0 {
+                    if self.record_line != 0 {
                         self.done = true;
                         return Err(());
                     }
@@ -3051,12 +3059,72 @@ fn merge_sidecar_into(fin: &mut Stats, side: &mut Stats) {
     fin.kmer_lookup = std::mem::take(&mut side.kmer_lookup);
 }
 
+fn is_long_read_file(path: &str) -> bool {
+    let mut f = match fs::File::open(path) {
+        Ok(x) => x,
+        Err(_) => return false,
+    };
+    let mut buf = vec![0u8; 65536];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return false,
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    let slice = buf.as_slice();
+    let mut pos = 0usize;
+    // skip leading blank lines to the header line
+    loop {
+        if pos >= n {
+            return false;
+        }
+        let j = find_newline(slice, pos);
+        if j >= n {
+            return false;
+        }
+        let empty = j == pos || (j == pos + 1 && slice[pos] == b'\r');
+        pos = j + 1;
+        if !empty {
+            break;
+        }
+    }
+    // sequence line is the next line; if > 512 bp treat as long read file
+    let j = find_newline(slice, pos);
+    if j >= n {
+        return n - pos > 512;
+    }
+    let mut end = j;
+    if end > pos && slice[end - 1] == b'\r' {
+        end -= 1;
+    }
+    end - pos > 512
+}
+
 fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, limits: &Limits, kmers_on: bool, dup_len: usize, casava_filter: bool, min_filter: u64, max_filter: u64, threads: usize) -> Result<Stats, String> {
     let size = match fs::metadata(path) {
         Ok(md) => md.len() as usize,
         Err(_) => 0,
     };
     if threads >= 2 && size >= 1024 * 1024 {
+        if threads == 2 && is_long_read_file(path) {
+            // Short-term: one worker + sidecar contends on long-read memory traffic;
+            // serial stats is faster for -t2 on long reads.
+            let mut wst = new_stats_with_adapters(adapter_defs);
+            wst.limits = clone_limits(limits);
+            wst.min_filter = min_filter;
+            wst.max_filter = max_filter;
+            let f = match fs::File::open(path) {
+                Ok(x) => x,
+                Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
+            };
+            parse_stream_file(&mut wst, f, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
+            return Ok(wst);
+        }
         let f = match fs::File::open(path) {
             Ok(x) => x,
             Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
