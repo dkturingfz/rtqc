@@ -38,7 +38,7 @@
   <div class="grid">
     <div class="card">
       <h2>98.25 GB 十文件套件：运行时间</h2>
-      <div class="cap">秒（越短越好）· 多线程口径：rtqc/FastQC-Rust 为 4 线程，Sequali 为 10 文件并行</div>
+      <div class="cap">秒（越短越好）· 多线程口径：rtqc/FastQC-Rust 为 4 线程，Sequali 为 10 文件并行。Java FastQC 未跑 98GB（耗时过长），另见下方 531MB 全工具对比</div>
       <div class="legend">
         <span><i style="background:#2563eb"></i>rtqc</span>
         <span><i style="background:#f59e0b"></i>FastQC-Rust v1.1.1</span>
@@ -54,8 +54,21 @@
         <span><i style="background:#2563eb"></i>rtqc</span>
         <span><i style="background:#f59e0b"></i>FastQC-Rust v1.1.1</span>
         <span><i style="background:#e11d48"></i>Sequali 1.0.2</span>
+        <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0</span>
       </div>
-      <canvas id="chartReads" height="300"></canvas>
+      <canvas id="chartReads" height="330"></canvas>
+    </div>
+
+    <div class="card">
+      <h2>531 MB 十文件套件：四种工具全量对比</h2>
+      <div class="cap">秒（越短越好）· 单线程 vs 多线程（rtqc/FastQC-Rust 4 线程，Sequali 10 进程并行，FastQC 4 线程）</div>
+      <div class="legend">
+        <span><i style="background:#2563eb"></i>rtqc</span>
+        <span><i style="background:#f59e0b"></i>FastQC-Rust v1.1.1</span>
+        <span><i style="background:#e11d48"></i>Sequali 1.0.2</span>
+        <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0</span>
+      </div>
+      <canvas id="chart531" height="330"></canvas>
     </div>
 
     <div class="card">
@@ -68,7 +81,9 @@
   <div class="badge">
     98.25 GB 套件：rtqc 228.7s（单线程）/ 214.4s（4 线程）&nbsp;·&nbsp;
     FastQC-Rust 269.6s / 223.9s&nbsp;·&nbsp; Sequali 349.8s / 244.4s。<br>
-    1 GB 长读：rtqc 2.17s &lt; FastQC-Rust 2.50s &lt; Sequali 3.43s；zlib：Rattle 0.093s &lt; zlib-rs 0.108s。
+    1 GB 长读：rtqc 2.17s &lt; FastQC-Rust 2.50s &lt; Sequali 3.43s &lt; FastQC(Java) 19.1s。<br>
+    531 MB 套件：rtqc 1.07s / 0.44s，FastQC-Rust 2.03s / 0.71s，Sequali 11.93s / 1.42s，FastQC(Java) 16.14s / 6.14s。
+    zlib：Rattle 0.093s &lt; zlib-rs 0.108s。
   </div>
 </div>
 
@@ -78,6 +93,7 @@
     rtqc: '#2563eb',
     rust: '#f59e0b',
     seq:  '#e11d48',
+    java: '#10b981',
   };
 
   function setup(canvas, cssHeight) {
@@ -134,7 +150,8 @@
       { key: 'rtqc', name: 'rtqc', color: palette.rtqc },
       { key: 'rust', name: 'FastQC-Rust v1.1.1', color: palette.rust },
       { key: 'seq',  name: 'Sequali 1.0.2', color: palette.seq },
-    ];
+      { key: 'java', name: 'FastQC (Java) v0.13.0', color: palette.java },
+    ].filter(g => series[g.key]);
 
     const catW = plotW / categories.length;
     const barW = Math.min(52, Math.max(26, catW * 0.13));
@@ -179,14 +196,28 @@
   }
 
   function drawReads() {
-    drawTimeBars('chartReads', 300,
+    drawTimeBars('chartReads', 330,
       ['短读（100bp）', '长读（25kb）'],
       {
         rtqc: [1.802, 2.172],
         rust: [3.044, 2.495],
         seq:  [2.859, 3.430],
+        java: [15.1, 19.1],
       },
-      { max: 4, ticks: 4, fmt: v => v.toFixed(2) + 's' }
+      { max: 20, ticks: 4, fmt: v => v.toFixed(2) + 's' }
+    );
+  }
+
+  function draw531() {
+    drawTimeBars('chart531', 330,
+      ['单线程', '多线程并行'],
+      {
+        rtqc: [1.070, 0.443],
+        rust: [2.034, 0.708],
+        seq:  [11.932, 1.420],
+        java: [16.140, 6.136],
+      },
+      { max: 18, ticks: 3, fmt: v => v.toFixed(2) + 's' }
     );
   }
 
@@ -223,6 +254,7 @@
   function render() {
     drawMain();
     drawReads();
+    draw531();
     drawZlib();
   }
   window.addEventListener('resize', render);
