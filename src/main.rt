@@ -20,6 +20,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::simd::prelude::*;
 
 mod core;
 mod data;
@@ -1765,7 +1766,16 @@ fn load_u64(data: &[u8], i: usize) -> u64 {
 
 fn find_newline(data: &[u8], start: usize) -> usize {
     let n = data.len();
+    let nl = u8x32::splat(b'\n');
     let mut i = start;
+    while i + 32 <= n {
+        let v = u8x32::from_slice(&data[i..i + 32]);
+        let mask = v.simd_eq(nl);
+        if mask.any() {
+            return i + (mask.to_bitmask().trailing_zeros() as usize);
+        }
+        i += 32;
+    }
     while i + 8 <= n {
         let w = load_u64(data, i);
         let x = w ^ 0x0a0a0a0a0a0a0a0au64;
@@ -1784,17 +1794,31 @@ fn find_newline(data: &[u8], start: usize) -> usize {
 fn uppercase_prefix(data: &mut [u8], start: usize, end: usize) {
     let mut i = start;
     let mut lower = false;
-    while i + 8 <= end {
-        let w = load_u64(data, i);
-        if (w & 0x2020202020202020u64) != 0 {
+    let sa = u8x32::splat(b'a');
+    let sz = u8x32::splat(b'z');
+    while i + 32 <= end {
+        let v = u8x32::from_slice(&data[i..i + 32]);
+        let mask = v.simd_ge(sa) & v.simd_le(sz);
+        if mask.any() {
             lower = true;
             break;
         }
-        i += 8;
+        i += 32;
+    }
+    if !lower {
+        while i + 8 <= end {
+            let w = load_u64(data, i);
+            if (w & 0x2020202020202020u64) != 0 {
+                lower = true;
+                break;
+            }
+            i += 8;
+        }
     }
     if !lower {
         while i < end {
-            if (data[i] & 0x20) != 0 {
+            let b = data[i];
+            if b >= b'a' && b <= b'z' {
                 lower = true;
                 break;
             }
@@ -2127,6 +2151,15 @@ fn status_str(s: u8, upper_case: bool) -> &'static str {
 struct Parts {
     data: String,
     summary: String,
+}
+
+impl Parts {
+    fn new() -> Parts {
+        Parts {
+            data: String::new(),
+            summary: String::new(),
+        }
+    }
 }
 
 fn add_module(p: &mut Parts, name: &str, status: u8, filename: &str, body: &str) {
@@ -3268,29 +3301,83 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
         encoding = "Sanger / Illumina 1.9";
     }
 
-    let mut p = Parts {
-        data: String::new(),
-        summary: String::new(),
-    };
+    let mut p = Parts::new();
     p.data.push_str("##FastQC\t0.13.0\n");
-
-    module_basic_stats(&st, display_name, encoding, &mut p);
-    module_per_base_quality(&st, display_name, opts.group_mode, offset, &mut p);
-    module_per_tile_quality(&st, display_name, opts.group_mode, offset, &mut p);
-    module_per_sequence_quality(&st, display_name, offset, &mut p);
-    module_per_base_content(&st, display_name, opts.group_mode, &mut p);
-    module_per_sequence_gc(&st, display_name, &mut p);
-    module_per_base_n(&st, display_name, opts.group_mode, &mut p);
-    module_length_distribution(&st, display_name, opts.group_mode, &mut p);
-    module_duplication_levels(&st, display_name, &mut p);
     let contams = match &opts.contaminant_file {
         Some(path) => build_contaminants_from_file(path.as_str()),
         None => build_contaminants(),
     };
-    module_overrepresented(&st, display_name, &contams, &mut p);
-    module_adapter_content(&st, display_name, opts.group_mode, &mut p);
-    if opts.kmers {
-        module_kmer_content(&st, display_name, opts.group_mode, &mut p);
+    if opts.threads > 1 {
+        // Module-level threading: contiguous module groups run concurrently, then
+        // their data/summary blocks are concatenated in canonical report order.
+        let st_r = &st;
+        let name_r = display_name;
+        let enc_r = encoding;
+        let off = offset;
+        let mode = opts.group_mode;
+        let do_kmers = opts.kmers;
+        let cont_r = &contams;
+        let (p0, p1, p2, p3) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(move || {
+                let mut q = Parts::new();
+                module_basic_stats(st_r, name_r, enc_r, &mut q);
+                module_per_base_quality(st_r, name_r, mode, off, &mut q);
+                module_per_tile_quality(st_r, name_r, mode, off, &mut q);
+                module_per_sequence_quality(st_r, name_r, off, &mut q);
+                q
+            });
+            let h1 = scope.spawn(move || {
+                let mut q = Parts::new();
+                module_per_base_content(st_r, name_r, mode, &mut q);
+                module_per_sequence_gc(st_r, name_r, &mut q);
+                module_per_base_n(st_r, name_r, mode, &mut q);
+                module_length_distribution(st_r, name_r, mode, &mut q);
+                q
+            });
+            let h2 = scope.spawn(move || {
+                let mut q = Parts::new();
+                module_duplication_levels(st_r, name_r, &mut q);
+                module_overrepresented(st_r, name_r, cont_r, &mut q);
+                q
+            });
+            let h3 = scope.spawn(move || {
+                let mut q = Parts::new();
+                module_adapter_content(st_r, name_r, mode, &mut q);
+                if do_kmers {
+                    module_kmer_content(st_r, name_r, mode, &mut q);
+                }
+                q
+            });
+            (
+                match h0.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h1.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h2.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h3.join() { Ok(q) => q, Err(_) => Parts::new() },
+            )
+        });
+        p.data.push_str(p0.data.as_str());
+        p.data.push_str(p1.data.as_str());
+        p.data.push_str(p2.data.as_str());
+        p.data.push_str(p3.data.as_str());
+        p.summary.push_str(p0.summary.as_str());
+        p.summary.push_str(p1.summary.as_str());
+        p.summary.push_str(p2.summary.as_str());
+        p.summary.push_str(p3.summary.as_str());
+    } else {
+        module_basic_stats(&st, display_name, encoding, &mut p);
+        module_per_base_quality(&st, display_name, opts.group_mode, offset, &mut p);
+        module_per_tile_quality(&st, display_name, opts.group_mode, offset, &mut p);
+        module_per_sequence_quality(&st, display_name, offset, &mut p);
+        module_per_base_content(&st, display_name, opts.group_mode, &mut p);
+        module_per_sequence_gc(&st, display_name, &mut p);
+        module_per_base_n(&st, display_name, opts.group_mode, &mut p);
+        module_length_distribution(&st, display_name, opts.group_mode, &mut p);
+        module_duplication_levels(&st, display_name, &mut p);
+        module_overrepresented(&st, display_name, &contams, &mut p);
+        module_adapter_content(&st, display_name, opts.group_mode, &mut p);
+        if opts.kmers {
+            module_kmer_content(&st, display_name, opts.group_mode, &mut p);
+        }
     }
 
     // output directory: -o/--outdir if given; else beside the input file; stdin -> cwd

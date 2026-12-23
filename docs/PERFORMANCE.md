@@ -29,8 +29,8 @@
 
 | 工具 | 线程 | wall-clock | wall 吞吐 | 每核吞吐 |
 |---|---:|---:|---:|---:|
-| **rtqc** | 1 | **235.6s** | **417.0 MB/s** | **417.0 MB/s** |
-| **rtqc** | 4 | **217.3s** | **452.1 MB/s** | **113.0 MB/s** |
+| **rtqc** | 1 | **228.7s** | **429.6 MB/s** | **429.6 MB/s** |
+| **rtqc** | 4 | **214.4s** | **458.3 MB/s** | **114.6 MB/s** |
 | FastQC-Rust v1.1.1 | 1 | 269.62s | 364.4 MB/s | 364.4 MB/s |
 | FastQC-Rust v1.1.1 | 4 | 223.93s | 438.8 MB/s | 109.7 MB/s |
 | Sequali 1.0.2 | 1（逐文件串行） | 349.8s | 280.9 MB/s | 280.9 MB/s |
@@ -38,10 +38,10 @@
 
 结论：
 
-- **单线程**：rtqc wall 417.0 MB/s > FastQC-Rust 364.4 > Sequali 280.9 MB/s；
+- **单线程**：rtqc wall 429.6 MB/s > FastQC-Rust 364.4 > Sequali 280.9 MB/s；
   每核吞吐同样领先。
-- **多线程**：rtqc wall 452.1 MB/s > FastQC-Rust 438.8 > Sequali 402.0 MB/s；
-  rtqc 每核 113.0 MB/s > FastQC-Rust 109.7 > Sequali 40.2 MB/s。
+- **多线程**：rtqc wall 458.3 MB/s > FastQC-Rust 438.8 > Sequali 402.0 MB/s；
+  rtqc 每核 114.6 MB/s > FastQC-Rust 109.7 > Sequali 40.2 MB/s。
 - Sequali 一次只接受一个输入文件；其多线程口径按 10 个单线程进程并行跑完整个十文件套件测得。
 - 实测基线文件保留在 `/home/aibox/rtqc_bench98/`（可通过上面的生成命令复现）。
 
@@ -49,23 +49,23 @@
 
 | 工具 | 短读 `bench1g` | 长读 `long1g` |
 |---|---:|---:|
-| **rtqc** | **546.4 MB/s** | **453.1 MB/s** |
+| **rtqc** | **560.3 MB/s** | **460.6 MB/s** |
 | Sequali 1.0.2 | 353.2 MB/s | 291.6 MB/s |
 | FastQC-Rust v1.1.1 | 331.7 MB/s | 400.9 MB/s |
 | Java FastQC v0.13.0 | 25.0 MB/s（53MB 文件测） | 7.5 MB/s |
 
-长读场景 rtqc 同样超过 Sequali（453.1 vs 291.6 MB/s）和 FastQC-Rust（453.1 vs 400.9 MB/s）。
+长读场景 rtqc 同样超过 Sequali（460.6 vs 291.6 MB/s）和 FastQC-Rust（460.6 vs 400.9 MB/s）。
 
 ## 4. 531 MB 十文件套件（热缓存）
 
 | 工具 | 线程 | wall-clock | wall 吞吐 | 每核吞吐 |
 |---|---:|---:|---:|---:|
-| **rtqc** | 1 | **1.085s** | **489.6 MB/s** | **489.6 MB/s** |
-| **rtqc** | 4 | **0.431s** | **1232.0 MB/s** | **308.0 MB/s** |
-| FastQC-Rust v1.1.1 | 1 | 2.018s | 263.4 MB/s | 263.4 MB/s |
-| FastQC-Rust v1.1.1 | 4 | 0.708s | 750.7 MB/s | 187.7 MB/s |
-| Sequali 1.0.2 | 1（10 文件串行） | 11.955s | 44.5 MB/s | 44.5 MB/s |
-| Sequali 1.0.2 | 10 文件并行 | 1.411s | 376.5 MB/s | 37.7 MB/s |
+| **rtqc** | 1 | **1.070s** | **496.4 MB/s** | **496.4 MB/s** |
+| **rtqc** | 4 | **0.443s** | **1199.3 MB/s** | **299.8 MB/s** |
+| FastQC-Rust v1.1.1 | 1 | 2.034s | 261.2 MB/s | 261.2 MB/s |
+| FastQC-Rust v1.1.1 | 4 | 0.708s | 750.9 MB/s | 187.7 MB/s |
+| Sequali 1.0.2 | 1（10 文件串行） | 11.932s | 44.5 MB/s | 44.5 MB/s |
+| Sequali 1.0.2 | 10 文件并行 | 1.420s | 374.1 MB/s | 37.4 MB/s |
 
 ## 5. gzip 与 zlib 解压专项
 
@@ -90,7 +90,8 @@ Rattle zlib 比 zlib-rs 0.6.6 快约 **15%**（569.6 vs 493.5 MB/s）。
 - `BASE_CODE[256]` 无分支查表计数；融合 seq/qual 热循环
 - 扁平化质量直方图（`qual_flat`）与位置碱基计数
 - 6 条默认 12bp 接头位并行 Shift-And 扫描（双 u64 状态机 + 合并命中分支）
-- SWAR 换行扫描与通用 uppercase 快速检测
+- **SIMD（`u8x32`）** 换行查找与 lowercase 检测；16/8 字节 SWAR tail
+- **模块级线程**：单文件 `-t>1` 时把连续的模块组并发执行（Basic/质量/tile、content/GC/N/length、dup/overrep、adapter/kmer），按报告固定顺序拼接 data/summary，输出逐字节不变
 - 重复序列键扁平字节 arena，避免逐读分配
 - gzip 解码独立线程、`-t` 文件级线程并行
 - 支持 `--casava` 分组/过滤、目录输入、`fastqc.fo`、自定义 `-a/-c`、`--dup_length`

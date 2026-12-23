@@ -17,7 +17,7 @@
 | M3 | 二期：Per tile、Per sequence GC content（理论分布）、Adapter Content、Kmer Content（`--kmers` 开启，默认禁用）+ Casava tile 头解析 | ✅ 完成：模块 3/6/11 纳入黄金逐字节对比 7/7 全过；Kmer 启用路径与启用 kmer 的 FastQC v0.13.0 对比一致；`--nogroup`/`--phred64` 回归通过 |
 | M4 | 二期：Sequence Duplication Levels、Overrepresented sequences（151 条内置 contaminant、自定义 `-a/-c` 库、`--dup_length`、10 万唯一序列冻结与迭代外推、`fastqc.fo`） | ✅ 完成：全部 12 模块中的 11 个默认模块纳入黄金比对比，7/7 逐字节一致（含并列排序、空文件 NaN、外推边界） |
 | M5 | 三期：gzip 输入（复用 Rattle `examples/zlib` 已验证 inflate，独立解压线程，支持多成员 gzip） | ✅ 完成：单成员/多成员 `.gz` 全模块逐字节一致；单文件 gzip 118.2 MB/s > FastQC-Rust 92.3 MB/s |
-| M6 | 三期：多文件、目录输入、`--casava`/`--nofilter`、`-t/--threads` 线程并行、输出 `fastqc.fo`、性能达标 | ✅ 完成；98.25GB 十文件套件（含长读）实测超过 FastQC-Rust v1.1.1 与 Sequali 1.0.2（见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)）：rtqc 单线程 417.0 MB/s、4 线程 452.1 MB/s（每核 113.0）；FastQC-Rust 364.4 / 438.8（每核 109.7）；Sequali 280.9 / 402.0（每核 40.2）；长读 1GB rtqc 453.1 > FastQC-Rust 400.9 > Sequali 291.6；Rattle zlib 569.6 MB/s > zlib-rs 493.5 MB/s |
+| M6 | 三期：多文件、目录输入、`--casava`/`--nofilter`、`--dup_length`、`fastqc.fo`、SIMD 热路径、模块级 + 文件级线程并行、性能达标 | ✅ 完成；98.25GB 十文件套件（含长读，冷盘）实测超过 FastQC-Rust v1.1.1 与 Sequali 1.0.2（见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)）：rtqc 单线程 429.6 MB/s、4 线程 458.3 MB/s（每核 114.6）；FastQC-Rust 364.4 / 438.8（每核 109.7）；Sequali 280.9 / 402.0（每核 40.2）；长读 1GB rtqc 460.6 > FastQC-Rust 400.9 > Sequali 291.6；Rattle zlib 569.6 MB/s > zlib-rs 493.5 MB/s |
 
 ### 本地运行 / 测试
 
