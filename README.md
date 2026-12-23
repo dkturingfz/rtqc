@@ -1,9 +1,9 @@
 # rtqc
 
-**FastQC-compatible sequencing quality-control tool written in [Rattle](https://github.com/anthropics/rattle) — verified end-to-end.**
+**FastQC-compatible sequencing quality-control tool written in [Rattle](https://github.com/anthropics/rattle) — with formally verified core statistics functions.**
 
 用 Rattle 重写的 FASTQ 测序质控工具：完整复刻原版 FastQC v0.13.0 的 12 个标准模块，
-输出与 MultiQC 兼容的 `fastqc_data.txt` / `summary.txt`，并带 AnTT 形式化规约与证明。
+输出与 MultiQC 兼容的 `fastqc_data.txt` / `summary.txt`；核心统计函数带 AnTT 形式化规约与证明。
 
 > rtqc = **R**attle + Quali**t**y **C**ontrol（也读作 “right QC”）
 > 权威基准：FastQC v0.13.0（Java 原版）—— 黄金测试要求输出逐字节一致。
