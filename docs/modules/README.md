@@ -19,8 +19,8 @@
 | 6 | Per sequence GC content | [06-per-sequence-gc-content.md](06-per-sequence-gc-content.md) | 二期 | ✔ 已验证（M3） |
 | 7 | Per base N content | [07-per-base-n-content.md](07-per-base-n-content.md) | ✅ | ☑ 已固化 |
 | 8 | Sequence Length Distribution | [08-sequence-length-distribution.md](08-sequence-length-distribution.md) | ✅ | ☑ 已固化 |
-| 9 | Sequence Duplication Levels | [09-sequence-duplication-levels.md](09-sequence-duplication-levels.md) | 二期 | ☑ 已固化 |
-| 10 | Overrepresented sequences | [10-overrepresented-sequences.md](10-overrepresented-sequences.md) | 二期 | ☑ 已固化 |
+| 9 | Sequence Duplication Levels | [09-sequence-duplication-levels.md](09-sequence-duplication-levels.md) | 二期 | ✔ 已验证（M4） |
+| 10 | Overrepresented sequences | [10-overrepresented-sequences.md](10-overrepresented-sequences.md) | 二期 | ✔ 已验证（M4） |
 | 11 | Adapter Content | [11-adapter-content.md](11-adapter-content.md) | 二期 | ✔ 已验证（M3） |
 | 12 | K-mer Content | [12-kmer-content.md](12-kmer-content.md) | 二期（**默认禁用**，见 14 §6） | ✔ 已验证（M3：`--kmers` 开启路径已实测） |
 | — | **全局规则（阈值表/分组/格式化/边界）** | [14-format-rules.md](14-format-rules.md) | — | ✅ M1 完成：16 项源码核对（§9+§10）+ 解析器，余 6 小尾巴（§10.8） |

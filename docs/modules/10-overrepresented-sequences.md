@@ -1,6 +1,6 @@
 # 10 Overrepresented sequences（二期，哈希模块）
 
-> 状态：☐ 规约中（二期）｜RastQC 易错点③所在模块
+> 状态：✔ 已验证（M4，与 FastQC v0.13.0 逐字节一致）｜RastQC 易错点③所在模块
 
 ## 1. 输出格式（✅ 2026-12-23 冒烟/边界实测确认，Java 0.13.0 = FastQC-Rust v1.1.1）
 
