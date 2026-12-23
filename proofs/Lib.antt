@@ -1,0 +1,25 @@
+-- rtqc — default tactic and hand proofs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌, ◌<◌
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+from RattleGenerated.Prelude use ThisTarget
+from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rtqc.specs use count
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- 计数不超过长度：proof by induction on the list
+pub count_le_length : (b : ℕ) (xs : List ℕ) → count b xs ≤ length xs
+unfolding count
+count_le_length b [] = grind_qf
+count_le_length b (x ∷ xs) = grind_qf (count_le_length b xs)
+
+pub core-count-overflow_add-n {𝓁} : core-count-overflow_add-n-goal {𝓁}
+core-count-overflow_add-n known =
+  omega only (known.loop-x.invariant, count_le_length known.args.b known.args.xs.now,
+              known.ranges.xs-length, known.wide_words.address_space)

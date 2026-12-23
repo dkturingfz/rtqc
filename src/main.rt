@@ -14,6 +14,9 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Read};
+
+mod core;
 
 const QUAL_MAX: usize = 150;
 const OFFSET: usize = 33; // Sanger / Illumina 1.9
@@ -99,14 +102,50 @@ fn linear_interval(max_len: usize) -> usize {
 }
 
 /// 返回 1-based 闭区间 (lower, upper)，与原版 BaseGroup 一致。
-fn make_groups(max_len: usize) -> Vec<(usize, usize)> {
+/// mode: 0 = linear (default), 1 = --nogroup, 2 = --expgroup
+fn make_groups(max_len: usize, mode: u8) -> Vec<(usize, usize)> {
     let mut groups: Vec<(usize, usize)> = Vec::new();
     if max_len == 0 {
+        return groups;
+    }
+    if mode == 1 {
+        for p in 1..=max_len {
+            groups.push((p, p));
+        }
         return groups;
     }
     if max_len <= 75 {
         for p in 1..=max_len {
             groups.push((p, p));
+        }
+        return groups;
+    }
+    if mode == 2 {
+        // BaseGroup.makeExponentialBaseGroups
+        let mut starting: usize = 1;
+        let mut interval: usize = 1;
+        while starting <= max_len {
+            let mut end = starting + (interval - 1);
+            if end > max_len {
+                end = max_len;
+            }
+            groups.push((starting, end));
+            starting += interval;
+            if starting == 10 && max_len > 75 {
+                interval = 5;
+            }
+            if starting == 50 && max_len > 200 {
+                interval = 10;
+            }
+            if starting == 100 && max_len > 300 {
+                interval = 50;
+            }
+            if starting == 500 && max_len > 1000 {
+                interval = 100;
+            }
+            if starting == 1000 && max_len > 2000 {
+                interval = 500;
+            }
         }
         return groups;
     }
@@ -219,19 +258,11 @@ fn add_record(st: &mut Stats, seq_raw: &[u8], qual: &[u8]) {
         }
     }
 
-    // upper-case base counts (for Basic Statistics %GC)
-    for i in 0..seq_len {
-        let b = seq[i];
-        if b == b'G' {
-            st.cg += 1;
-        } else if b == b'A' {
-            st.ca += 1;
-        } else if b == b'T' {
-            st.ct += 1;
-        } else if b == b'C' {
-            st.cc += 1;
-        }
-    }
+    // upper-case base counts (for Basic Statistics %GC): uses the verified core::count
+    st.cg += core::count(b'G', seq.as_slice()) as u64;
+    st.ca += core::count(b'A', seq.as_slice()) as u64;
+    st.ct += core::count(b'T', seq.as_slice()) as u64;
+    st.cc += core::count(b'C', seq.as_slice()) as u64;
 
     // length histogram
     if st.len_counts.len() <= seq_len {
@@ -287,9 +318,11 @@ fn add_record(st: &mut Stats, seq_raw: &[u8], qual: &[u8]) {
     }
 }
 
+const TRUNC_MSG: &str = "Ran out of data in the middle of a fastq entry.  Your file is probably truncated";
+
 /// 解析 FASTQ（严格 4 行制；记录之间空行跳过；seq 统一 uppercase）。
-/// 返回 None 表示格式错误（错误消息按原版语义留待后续）。
-fn parse(data: &[u8]) -> Option<Stats> {
+/// 错误消息对齐 FastQC v0.13.0 的 FastQFile（行号为 1-based 的文件行号）。
+fn parse(data: &[u8]) -> Result<Stats, String> {
     let mut lines: Vec<&[u8]> = Vec::new();
     let n = data.len();
     let mut i = 0usize;
@@ -316,31 +349,32 @@ fn parse(data: &[u8]) -> Option<Stats> {
             break;
         }
         let header = lines[li];
-        li += 1;
         if header[0] != b'@' {
-            return None;
+            return Err(format!("ID line didn't start with '@' at line {}", li + 1));
         }
+        li += 1;
         if li >= lines.len() {
-            return None; // truncated: expected sequence
+            return Err(String::from(TRUNC_MSG)); // truncated: expected sequence
         }
         let seq = lines[li];
         li += 1;
         if li >= lines.len() {
-            return None; // truncated: expected midline
+            return Err(String::from(TRUNC_MSG)); // truncated: expected midline
         }
         let mid = lines[li];
-        li += 1;
         if mid.len() == 0 || mid[0] != b'+' {
-            return None;
+            let mid_s = String::from_utf8(mid.to_vec()).unwrap_or(String::new());
+            return Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, li + 1));
         }
+        li += 1;
         if li >= lines.len() {
-            return None; // truncated: expected quality
+            return Err(String::from(TRUNC_MSG)); // truncated: expected quality
         }
         let qual = lines[li];
         li += 1;
         add_record(&mut st, seq, qual);
     }
-    Some(st)
+    Ok(st)
 }
 
 // ───────────────────────── 各模块计算与渲染 ─────────────────────────
@@ -512,11 +546,11 @@ fn module_basic_stats(st: &Stats, filename: &str, p: &mut Parts) {
     add_module(p, "Basic Statistics", 0, filename, &body);
 }
 
-fn module_per_base_quality(st: &Stats, filename: &str, p: &mut Parts) {
+fn module_per_base_quality(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
     if st.qual_hist.len() == 0 {
         return; // ignoreInReport: no quality data
     }
-    let groups = make_groups(st.qual_hist.len());
+    let groups = make_groups(st.qual_hist.len(), mode);
     let mut body = String::new();
     body.push_str("#Base\tMean\tMedian\tLower Quartile\tUpper Quartile\t10th Percentile\t90th Percentile\n");
     let mut status: u8 = 0;
@@ -597,9 +631,9 @@ fn module_per_sequence_quality(st: &Stats, filename: &str, p: &mut Parts) {
     add_module(p, "Per sequence quality scores", status, filename, &body);
 }
 
-fn module_per_base_content(st: &Stats, filename: &str, p: &mut Parts) {
+fn module_per_base_content(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
     let n = st.g_counts.len();
-    let groups = make_groups(n);
+    let groups = make_groups(n, mode);
     let mut body = String::new();
     body.push_str("#Base\tG\tA\tT\tC\n");
     let mut status: u8 = 0;
@@ -641,9 +675,9 @@ fn module_per_base_content(st: &Stats, filename: &str, p: &mut Parts) {
     add_module(p, "Per base sequence content", status, filename, &body);
 }
 
-fn module_per_base_n(st: &Stats, filename: &str, p: &mut Parts) {
+fn module_per_base_n(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
     let n = st.n_counts.len();
-    let groups = make_groups(n);
+    let groups = make_groups(n, mode);
     let mut body = String::new();
     body.push_str("#Base\tN-Count\n");
     let mut status: u8 = 0;
@@ -670,7 +704,7 @@ fn module_per_base_n(st: &Stats, filename: &str, p: &mut Parts) {
     add_module(p, "Per base N content", status, filename, &body);
 }
 
-fn module_length_distribution(st: &Stats, filename: &str, p: &mut Parts) {
+fn module_length_distribution(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
     // minLen / maxLen over observed lengths
     let mut min_len: i64 = -1;
     let mut max_len: i64 = 0;
@@ -691,24 +725,30 @@ fn module_length_distribution(st: &Stats, filename: &str, p: &mut Parts) {
     max_len += 1;
 
     // getSizeDistribution(minLen, maxLen)
-    let span = max_len - min_len;
-    let mut base: i64 = 1;
-    while base > span {
-        base /= 10;
-    }
     let mut interval: i64 = 1;
-    'outer: loop {
-        let divs = [1i64, 2, 5];
-        for d in 0..3 {
-            let tester = base * divs[d];
-            if span / tester <= 50 {
-                interval = tester;
-                break 'outer;
-            }
+    let starting: i64;
+    if mode == 1 {
+        // --nogroup
+        starting = min_len;
+    } else {
+        let span = max_len - min_len;
+        let mut base: i64 = 1;
+        while base > span {
+            base /= 10;
         }
-        base *= 10;
+        'outer: loop {
+            let divs = [1i64, 2, 5];
+            for d in 0..3 {
+                let tester = base * divs[d];
+                if span / tester <= 50 {
+                    interval = tester;
+                    break 'outer;
+                }
+            }
+            base *= 10;
+        }
+        starting = (min_len / interval) * interval;
     }
-    let starting: i64 = (min_len / interval) * interval;
 
     let mut categories: usize = 0;
     let mut cur: i64 = starting;
@@ -788,54 +828,103 @@ fn base_name(path: &str) -> String {
     s
 }
 
-fn stem_of(filename: &str) -> String {
-    // strip trailing ".gz", then strip last extension
-    let mut f = filename;
-    if f.len() > 3 && &f[f.len() - 3..] == ".gz" {
-        f = &f[..f.len() - 3];
-    }
-    let b = f.as_bytes();
-    let mut lastdot: usize = b.len();
-    for i in 0..b.len() {
-        if b[i] == b'.' {
-            lastdot = i;
+/// Directory part of a path, or "." when there is none.
+fn dirname_of(path: &str) -> String {
+    let b = path.as_bytes();
+    let mut i = b.len();
+    while i > 0 {
+        if b[i - 1] == b'/' {
+            break;
         }
+        i -= 1;
+    }
+    if i == 0 {
+        return String::from(".");
+    }
+    let mut end = i;
+    while end > 1 && b[end - 1] == b'/' {
+        end -= 1;
     }
     let mut s = String::new();
-    s.push_str(&f[..lastdot]);
+    s.push_str(&path[..end]);
     s
 }
 
-fn run() -> u8 {
-    let mut arguments = env::args();
-    let _program = arguments.next_bytes();
-    let Some(path_bytes) = arguments.next_bytes() else {
-        eprintln!("rtqc: usage: rtqc FILE.fastq");
-        return 2;
-    };
-    let Ok(path) = String::from_utf8(path_bytes.to_vec()) else {
-        eprintln!("rtqc: path is not utf-8");
-        return 2;
-    };
+fn strip_suffix(s: &str, suf: &str) -> String {
+    if s.len() >= suf.len() && &s[s.len() - suf.len()..] == suf {
+        String::from(&s[..s.len() - suf.len()])
+    } else {
+        String::from(s)
+    }
+}
 
-    let data = match fs::read(path.as_str()) {
-        Ok(d) => d,
-        Err(_) => {
-            eprintln!("rtqc: cannot read {}", path);
-            return 1;
+/// Output name stem, as FastQC's OfflineRunner.analysisComplete:
+/// remove "stdin:", then strip suffixes in order (.gz .bz2 .txt .fastq .fq .csfastq .sam .bam .ubam).
+fn fastqc_stem(name_with_prefix: &str) -> String {
+    let mut s = String::from(name_with_prefix);
+    if let Some(rest) = s.strip_prefix("stdin:") {
+        s = String::from(rest);
+    }
+    let suffixes = [".gz", ".bz2", ".txt", ".fastq", ".fq", ".csfastq", ".sam", ".bam", ".ubam"];
+    for i in 0..suffixes.len() {
+        s = strip_suffix(s.as_str(), suffixes[i]);
+    }
+    s
+}
+
+/// Name shown in Basic Statistics "Filename": basename with a leading "stdin:" removed.
+fn display_name_of(path: &str) -> String {
+    let b = base_name(path);
+    if let Some(rest) = b.strip_prefix("stdin:") {
+        String::from(rest)
+    } else {
+        b
+    }
+}
+
+struct Opts {
+    outdir: Option<String>,
+    group_mode: u8, // 0 linear, 1 nogroup, 2 expgroup
+}
+
+fn process_one(path: &str, is_stdin: bool, opts: &Opts) -> u8 {
+    // returns: 0 = ok/skipped, 1 = analysis failed
+    let data: Vec<u8>;
+    if is_stdin {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut input = io::stdin();
+        match input.read_to_end(&mut buf) {
+            Ok(_) => {
+                data = buf;
+            }
+            Err(_) => {
+                eprintln!("Failed to process file stdin");
+                return 1;
+            }
         }
-    };
+    } else {
+        match fs::read(path) {
+            Ok(d) => {
+                data = d;
+            }
+            Err(_) => {
+                eprintln!("Skipping '{}' which didn't exist, or couldn't be read", path);
+                return 0;
+            }
+        }
+    }
 
+    let display_name = display_name_of(path);
     let st = match parse(&data) {
-        Some(s) => s,
-        None => {
-            eprintln!("rtqc: failed to parse FASTQ (truncated or invalid format)");
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("Failed to process file {}", display_name);
+            eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
             return 1;
         }
     };
 
-    let filename = base_name(&path);
-    let stem = stem_of(&filename);
+    let stem = fastqc_stem(display_name.as_str());
 
     let mut p = Parts {
         data: String::new(),
@@ -843,23 +932,103 @@ fn run() -> u8 {
     };
     p.data.push_str("##FastQC\t0.13.0\n");
 
-    module_basic_stats(&st, &filename, &mut p);
-    module_per_base_quality(&st, &filename, &mut p);
-    module_per_sequence_quality(&st, &filename, &mut p);
-    module_per_base_content(&st, &filename, &mut p);
-    module_per_base_n(&st, &filename, &mut p);
-    module_length_distribution(&st, &filename, &mut p);
+    module_basic_stats(&st, &display_name, &mut p);
+    module_per_base_quality(&st, &display_name, opts.group_mode, &mut p);
+    module_per_sequence_quality(&st, &display_name, &mut p);
+    module_per_base_content(&st, &display_name, opts.group_mode, &mut p);
+    module_per_base_n(&st, &display_name, opts.group_mode, &mut p);
+    module_length_distribution(&st, &display_name, opts.group_mode, &mut p);
 
-    let dir = format!("{}_fastqc", stem);
+    // output directory: -o/--outdir if given; else beside the input file; stdin -> cwd
+    let out_base: String;
+    match &opts.outdir {
+        Some(d) => {
+            out_base = String::from(d.as_str());
+        }
+        None => {
+            if is_stdin {
+                out_base = String::from(".");
+            } else {
+                out_base = dirname_of(path);
+            }
+        }
+    }
+    let dir = format!("{}/{}_fastqc", out_base, stem);
     let _ = fs::create_dir(dir.as_str());
     let data_path = format!("{}/fastqc_data.txt", dir);
     let summary_path = format!("{}/summary.txt", dir);
     if fs::write(data_path.as_str(), p.data.as_str()).is_err() {
-        eprintln!("rtqc: cannot write {}", data_path);
+        eprintln!("Failed to process file {}", display_name);
         return 1;
     }
     if fs::write(summary_path.as_str(), p.summary.as_str()).is_err() {
-        eprintln!("rtqc: cannot write {}", summary_path);
+        eprintln!("Failed to process file {}", display_name);
+        return 1;
+    }
+    0
+}
+
+fn run() -> u8 {
+    let mut arguments = env::args();
+    let _program = arguments.next_bytes();
+    let mut args: Vec<String> = Vec::new();
+    while let Some(b) = arguments.next_bytes() {
+        if let Ok(s) = String::from_utf8(b.to_vec()) {
+            args.push(s);
+        }
+    }
+
+    let mut opts = Opts {
+        outdir: None,
+        group_mode: 0,
+    };
+    let mut files: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--help" || a == "-h" {
+            println!("rtqc — FastQC-compatible sequencing QC tool written in Rattle");
+            println!("usage: rtqc [options] FILE.fastq ...   (or: cat FILE.fastq | rtqc stdin)");
+            println!("options: -o/--outdir DIR  --nogroup  --expgroup  -q/--quiet  -v/--version");
+            return 0;
+        } else if a == "--version" || a == "-v" {
+            println!("rtqc 0.1.0 (FastQC v0.13.0 compatible)");
+            return 0;
+        } else if a == "--nogroup" {
+            opts.group_mode = 1;
+        } else if a == "--expgroup" {
+            opts.group_mode = 2;
+        } else if a == "-o" || a == "--outdir" {
+            if i + 1 < args.len() {
+                i += 1;
+                opts.outdir = Some(args[i].clone());
+            }
+        } else if a == "-q" || a == "--quiet" || a == "--extract" || a == "--noextract" || a == "--delete" || a == "--svg" || a == "--casava" || a == "--nofilter" || a == "--nano" {
+            // accepted, no effect in rtqc (no zip/html output; casava grouping not yet implemented)
+        } else if a == "-t" || a == "--threads" || a == "--memory" || a == "-k" || a == "--kmers" || a == "--min_length" || a == "--dup_length" || a == "-c" || a == "--contaminants" || a == "-a" || a == "--adapters" || a == "-l" || a == "--limits" || a == "-d" || a == "--dir" || a == "-j" || a == "--java" || a == "-f" || a == "--format" {
+            i += 1; // skip option value (accepted; single-thread / fastq-only for now)
+        } else if a.starts_with('-') && a.len() > 1 {
+            // unknown option: ignore (be permissive)
+        } else {
+            files.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    if files.len() == 0 {
+        eprintln!("rtqc: no input files (usage: rtqc [options] FILE.fastq ...  or  ... | rtqc stdin)");
+        return 2;
+    }
+
+    let use_stdin = files.len() == 1 && files[0].starts_with("stdin");
+    let mut something_failed = false;
+    for fi in 0..files.len() {
+        let rc = process_one(files[fi].as_str(), use_stdin, &opts);
+        if rc != 0 {
+            something_failed = true;
+        }
+    }
+    if something_failed {
         return 1;
     }
     0

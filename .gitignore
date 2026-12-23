@@ -12,3 +12,6 @@ bazel-*
 
 # Local distdir for Bazel downloads (see .bazelrc)
 /.bazel-distdir/
+
+# Python
+__pycache__/

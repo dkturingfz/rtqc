@@ -1,0 +1,20 @@
+// rtqc — 核心纯函数（plain Rattle + AnTT 功能规约）
+//
+// 与 src/main.rt（Rust dialect）同 crate：本文件用 #![dialect(Rattle)] 退出 dialect，
+// 每个函数带 ensures 契约，证明见 proofs/ 与 proofs/Invariants.antt。
+// 语义对齐 docs/modules/*.md 与 specs/Lib.antt。
+
+#![dialect(Rattle)]
+
+/// 字符 b 在字节切片中出现的次数（specs.count 的数学定义）。
+pub fn count(b: u8, xs: &[u8]) -> usize
+    ensures { result ≡ specs.count b xs.now }
+{
+    let mut n = 0;
+    for &x in xs {
+        if x == b {
+            n += 1;
+        }
+    }
+    n
+}
