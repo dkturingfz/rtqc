@@ -80,10 +80,10 @@
   </div>
 
   <div class="badge">
-    98.25 GB 套件：rtqc 253.4s（单线程）/ 221.1s（4 线程）&nbsp;·&nbsp;
+    98.25 GB 套件：rtqc 232.6s（单线程）/ 219.5s（4 线程）&nbsp;·&nbsp;
     FastQC-Rust 269.6s / 223.9s&nbsp;·&nbsp; Sequali 349.8s / 244.4s。<br>
-    1 GB 长读：rtqc 1.92s &lt; FastQC-Rust 2.50s &lt; Sequali 3.43s &lt; FastQC(Java) 19.1s。<br>
-    531 MB 套件：rtqc 1.07s / 0.44s，FastQC-Rust 2.03s / 0.71s，Sequali 11.93s / 1.42s，FastQC(Java) 16.14s / 6.14s。<br>
+    1 GB 长读：rtqc 1.08s &lt; FastQC-Rust 2.50s &lt; Sequali 3.43s &lt; FastQC(Java) 19.1s。<br>
+    531 MB 套件：rtqc 0.98s / 0.40s，FastQC-Rust 2.03s / 0.71s，Sequali 11.76s / 1.39s，FastQC(Java) 16.14s / 6.14s。<br>
     98GB 的 Java FastQC 条为估算（≈1553.9s / ≈930.8s）：由 1GB 短/长读实测吞吐外推并考虑 4 线程加速，未直接跑满 98GB。zlib：Rattle 0.093s &lt; zlib-rs 0.108s。
   </div>
 </div>
@@ -203,7 +203,7 @@
     drawTimeBars('chartMain', 350,
       ['单线程', '多线程并行'],
       {
-        rtqc: [253.4, 221.1],
+        rtqc: [232.6, 219.5],
         rust: [269.6, 223.9],
         seq:  [349.8, 244.4],
         java: [1553.9, 930.8],
@@ -216,7 +216,7 @@
     drawTimeBars('chartReads', 330,
       ['短读（100bp）', '长读（25kb）'],
       {
-        rtqc: [1.818, 1.921],
+        rtqc: [1.728, 1.081],
         rust: [3.044, 2.495],
         seq:  [2.859, 3.430],
         java: [15.1, 19.1],
@@ -229,9 +229,9 @@
     drawTimeBars('chart531', 330,
       ['单线程', '多线程并行'],
       {
-        rtqc: [1.070, 0.427],
-        rust: [2.034, 0.708],
-        seq:  [11.932, 1.420],
+        rtqc: [0.976, 0.396],
+        rust: [2.028, 0.706],
+        seq:  [11.761, 1.388],
         java: [16.140, 6.136],
       },
       { max: 18, ticks: 3, fmt: v => (v < 5 ? v.toFixed(2) : v.toFixed(1)) + 's' }

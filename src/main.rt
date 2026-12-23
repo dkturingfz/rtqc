@@ -19,7 +19,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::simd::prelude::*;
 
 mod core;
@@ -610,10 +610,17 @@ struct Stats {
     qual_hist: Vec<Vec<u64>>, // materialized for module 02
     avg_qual: Vec<u64>,       // [raw average char code]
     pos_base: Vec<[u64; 6]>,
+    vbase_a: Vec<u8>,
+    vbase_c: Vec<u8>,
+    vbase_g: Vec<u8>,
+    vbase_t: Vec<u8>,
+    vbase_n: Vec<u8>,
+    vbase_pending: u32,
     len_counts: Vec<u64>, // [length]
     // 06 Per sequence GC content
     gc_dist: Vec<f64>,              // [gc percentage 0..100]
     gc_models: Vec<(usize, Vec<f64>)>, // (truncated length, weight per pct)
+    gc_pairs: Vec<u64>,             // chunk-parallel per-read (glen << 32 | gc)
     // 11 Adapter Content
     adapter_names: Vec<String>,
     adapter_seqs: Vec<Vec<u8>>,
@@ -621,6 +628,7 @@ struct Stats {
     adapter_longest: usize,
     adapter_by_first: Vec<Vec<usize>>,
     adapter_bp: bool,
+    adapter_simd_default: bool,
     adapter_mask1: Vec<u64>,
     adapter_mask2: Vec<u64>,
     adapter_positions: Vec<Vec<u64>>, // [adapter][position] prefix-sum deltas
@@ -669,15 +677,23 @@ fn new_stats() -> Stats {
         qual_hist: Vec::new(),
         avg_qual: vec![0u64; QUAL_MAX],
         pos_base: Vec::new(),
+        vbase_a: Vec::new(),
+        vbase_c: Vec::new(),
+        vbase_g: Vec::new(),
+        vbase_t: Vec::new(),
+        vbase_n: Vec::new(),
+        vbase_pending: 0,
         len_counts: Vec::new(),
         gc_dist: vec![0.0f64; 101],
         gc_models: Vec::new(),
+        gc_pairs: Vec::new(),
         adapter_names: Vec::new(),
         adapter_seqs: Vec::new(),
         adapter_strs: Vec::new(),
         adapter_longest: 0,
         adapter_by_first: Vec::new(),
         adapter_bp: false,
+        adapter_simd_default: false,
         adapter_mask1: Vec::new(),
         adapter_mask2: Vec::new(),
         adapter_positions: Vec::new(),
@@ -789,6 +805,89 @@ fn find_subslice(seq: &[u8], pat: &[u8]) -> Option<usize> {
     None
 }
 
+fn simd_load_pad(seq: &[u8], start: usize) -> u8x32 {
+    if start + 32 <= seq.len() {
+        u8x32::from_slice(&seq[start..start + 32])
+    } else {
+        let mut arr = [b'!'; 32];
+        let mut k = 0usize;
+        while k < 32 && start + k < seq.len() {
+            arr[k] = seq[start + k];
+            k += 1;
+        }
+        u8x32::from_array(arr)
+    }
+}
+
+fn adapter_match_at(seq: &[u8], pos: usize, pat: &[u8]) -> bool {
+    let mut k = 0usize;
+    while k < 12 {
+        let b = seq[pos + k] | 32;
+        let p = pat[k] | 32;
+        if b != p {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn add_adapter_record_simd(st: &mut Stats, seq: &[u8]) {
+    let seq_len = seq.len();
+    let la = st.adapter_longest;
+    let na = st.adapter_seqs.len();
+    if seq_len < la || na != 6 || la != 12 {
+        return;
+    }
+    let max_start = seq_len - la;
+    let mut found: [i64; 6] = [-1, -1, -1, -1, -1, -1];
+    let mut remaining = na;
+    let mut i = 0usize;
+    while i <= max_start && remaining > 0 {
+        let n0 = simd_load_pad(seq, i) | u8x32::splat(0x20);
+        let n1 = simd_load_pad(seq, i + 1) | u8x32::splat(0x20);
+        let n2 = simd_load_pad(seq, i + 2) | u8x32::splat(0x20);
+        let n3 = simd_load_pad(seq, i + 3) | u8x32::splat(0x20);
+        let avail = max_start - i + 1;
+        let valid_mask: u64 = if avail >= 32 {
+            0xffff_ffffu64
+        } else {
+            (1u64 << avail) - 1
+        };
+        for a in 0..na {
+            if found[a] >= 0 {
+                continue;
+            }
+            let pat = &st.adapter_seqs[a];
+            let mask = n0.simd_eq(u8x32::splat(pat[0] | 0x20))
+                & n1.simd_eq(u8x32::splat(pat[1] | 0x20))
+                & n2.simd_eq(u8x32::splat(pat[2] | 0x20))
+                & n3.simd_eq(u8x32::splat(pat[3] | 0x20));
+            let mut bits = mask.to_bitmask() & valid_mask;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let j = i + bit;
+                if adapter_match_at(seq, j, pat.as_slice()) {
+                    found[a] = j as i64;
+                    remaining -= 1;
+                    break;
+                }
+                bits &= bits - 1;
+            }
+        }
+        i += 32;
+    }
+    for a in 0..na {
+        if found[a] >= 0 && st.adapter_longest_seq >= la {
+            let upper = st.adapter_longest_seq - la;
+            let idx = found[a] as usize;
+            if idx <= upper {
+                st.adapter_positions[a][idx] += 1;
+            }
+        }
+    }
+}
+
 fn add_adapter_record(st: &mut Stats, seq: &[u8]) {
     let seq_len = seq.len();
     let la = st.adapter_longest;
@@ -801,6 +900,10 @@ fn add_adapter_record(st: &mut Stats, seq: &[u8]) {
             // sum gives the carry-over counts for all later positions.
             st.adapter_positions[a].resize(new_len, 0);
         }
+    }
+    if st.adapter_simd_default && seq_len >= 512 {
+        add_adapter_record_simd(st, seq);
+        return;
     }
     if st.adapter_bp {
         let ones1: u64 = 0x0001000100010001u64;
@@ -1871,15 +1974,194 @@ fn upper(b: u8) -> u8 {
     core::upper_byte(b)
 }
 
+fn flush_vbase(st: &mut Stats) {
+    if st.vbase_pending == 0 {
+        return;
+    }
+    let len = st.vbase_a.len();
+    if len == 0 {
+        st.vbase_pending = 0;
+        return;
+    }
+    if st.pos_base.len() < len {
+        while st.pos_base.len() < len {
+            st.pos_base.push([0, 0, 0, 0, 0, 0]);
+        }
+    }
+    for i in 0..len {
+        let a = st.vbase_a[i];
+        if a != 0 {
+            st.pos_base[i][1] += a as u64;
+            st.vbase_a[i] = 0;
+        }
+        let c = st.vbase_c[i];
+        if c != 0 {
+            st.pos_base[i][2] += c as u64;
+            st.vbase_c[i] = 0;
+        }
+        let g = st.vbase_g[i];
+        if g != 0 {
+            st.pos_base[i][3] += g as u64;
+            st.vbase_g[i] = 0;
+        }
+        let tv = st.vbase_t[i];
+        if tv != 0 {
+            st.pos_base[i][4] += tv as u64;
+            st.vbase_t[i] = 0;
+        }
+        let nv = st.vbase_n[i];
+        if nv != 0 {
+            st.pos_base[i][5] += nv as u64;
+            st.vbase_n[i] = 0;
+        }
+    }
+    st.vbase_pending = 0;
+}
+
+fn finalize_pos_base(st: &mut Stats) {
+    let n = st.pos_base.len();
+    if n == 0 {
+        return;
+    }
+    let lc = st.len_counts.len();
+    let mut suffix: u64 = 0;
+    let mut pos = n;
+    while pos > 0 {
+        pos -= 1;
+        let idx = pos + 1;
+        if idx < lc {
+            suffix += st.len_counts[idx];
+        }
+        let known = st.pos_base[pos][1]
+            + st.pos_base[pos][2]
+            + st.pos_base[pos][3]
+            + st.pos_base[pos][4]
+            + st.pos_base[pos][5];
+        st.pos_base[pos][0] = if suffix > known { suffix - known } else { 0 };
+    }
+}
+
+/// Vertical SIMD base counting: 32 bases per vector comparison, per-position u8
+/// counters flushed into pos_base every 255 reads. Also returns GC count for the
+/// first `glen` bases (or whole read when glen == seq.len()).
+fn add_vbase_record(st: &mut Stats, seq: &[u8], glen: usize) -> u64 {
+    let n = seq.len();
+    if st.vbase_a.len() < n {
+        st.vbase_a.resize(n, 0);
+        st.vbase_c.resize(n, 0);
+        st.vbase_g.resize(n, 0);
+        st.vbase_t.resize(n, 0);
+        st.vbase_n.resize(n, 0);
+    }
+    let bit20 = u8x32::splat(0x20);
+    let sa = u8x32::splat(b'a');
+    let sc = u8x32::splat(b'c');
+    let sg = u8x32::splat(b'g');
+    let stv = u8x32::splat(b't');
+    let sn = u8x32::splat(b'n');
+    let ones = u8x32::splat(1u8);
+    let zeros = u8x32::splat(0u8);
+    let mut ca: u64 = 0;
+    let mut cc: u64 = 0;
+    let mut cg: u64 = 0;
+    let mut ct: u64 = 0;
+    let mut gc_glen: u64 = 0;
+    let track = glen != n && glen > 0;
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v = u8x32::from_slice(&seq[i..i + 32]) | bit20;
+        let ma = v.simd_eq(sa);
+        let mc = v.simd_eq(sc);
+        let mg = v.simd_eq(sg);
+        let mt = v.simd_eq(stv);
+        let mn = v.simd_eq(sn);
+        let ba = ma.to_bitmask();
+        let bc = mc.to_bitmask();
+        let bg = mg.to_bitmask();
+        let bt = mt.to_bitmask();
+        let bn = mn.to_bitmask();
+        let na = ba.count_ones() as u64;
+        let nc = bc.count_ones() as u64;
+        let ng = bg.count_ones() as u64;
+        let nt = bt.count_ones() as u64;
+        ca += na;
+        cc += nc;
+        cg += ng;
+        ct += nt;
+        if track && glen > i {
+            if glen >= i + 32 {
+                gc_glen += nc + ng;
+            } else {
+                let bits = (glen - i) as u32;
+                let mask: u64 = (1u64 << bits) - 1;
+                gc_glen += (bc & mask).count_ones() as u64 + (bg & mask).count_ones() as u64;
+            }
+        }
+        let va = u8x32::from_slice(&st.vbase_a[i..i + 32]) + ma.select(ones, zeros);
+        va.copy_to_slice(&mut st.vbase_a[i..i + 32]);
+        let vc = u8x32::from_slice(&st.vbase_c[i..i + 32]) + mc.select(ones, zeros);
+        vc.copy_to_slice(&mut st.vbase_c[i..i + 32]);
+        let vg = u8x32::from_slice(&st.vbase_g[i..i + 32]) + mg.select(ones, zeros);
+        vg.copy_to_slice(&mut st.vbase_g[i..i + 32]);
+        let vt = u8x32::from_slice(&st.vbase_t[i..i + 32]) + mt.select(ones, zeros);
+        vt.copy_to_slice(&mut st.vbase_t[i..i + 32]);
+        let vn = u8x32::from_slice(&st.vbase_n[i..i + 32]) + mn.select(ones, zeros);
+        vn.copy_to_slice(&mut st.vbase_n[i..i + 32]);
+        i += 32;
+    }
+    while i < n {
+        let c = seq[i] | 32;
+        if c == b'a' {
+            st.vbase_a[i] += 1;
+            ca += 1;
+        } else if c == b'c' {
+            st.vbase_c[i] += 1;
+            cc += 1;
+            if track && i < glen {
+                gc_glen += 1;
+            }
+        } else if c == b'g' {
+            st.vbase_g[i] += 1;
+            cg += 1;
+            if track && i < glen {
+                gc_glen += 1;
+            }
+        } else if c == b't' {
+            st.vbase_t[i] += 1;
+            ct += 1;
+        } else if c == b'n' {
+            st.vbase_n[i] += 1;
+        }
+        i += 1;
+    }
+    st.ca += ca;
+    st.cc += cc;
+    st.cg += cg;
+    st.ct += ct;
+    st.vbase_pending += 1;
+    if st.vbase_pending >= 255 {
+        flush_vbase(st);
+    }
+    if track {
+        gc_glen
+    } else {
+        cg + cc
+    }
+}
+
 fn flush_qual_bins(st: &mut Stats) {
     if st.qual_bins_pending == 0 {
         return;
     }
-    let positions = st.qual_bins.len() / 128;
+    let positions = st.qual_bins.len() / 64;
+    let need = positions * QUAL_MAX;
+    if st.qual_flat.len() < need {
+        st.qual_flat.resize(need, 0);
+    }
     for pos in 0..positions {
-        let bbase = pos * 128;
-        let fbase = pos * QUAL_MAX;
-        for q in 0..128 {
+        let bbase = pos * 64;
+        let fbase = pos * QUAL_MAX + 32;
+        for q in 0..64 {
             let v = st.qual_bins[bbase + q];
             if v != 0 {
                 st.qual_flat[fbase + q] += v as u64;
@@ -1908,11 +2190,6 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
         }
     }
 
-    let mut cg: u64 = 0;
-    let mut ca: u64 = 0;
-    let mut ct: u64 = 0;
-    let mut cc: u64 = 0;
-
     if filtered {
         let mut bc: [u64; 6] = [0, 0, 0, 0, 0, 0];
         for i in 0..seq_len {
@@ -1937,12 +2214,6 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
     }
     st.len_counts[seq_len] += 1;
 
-    if st.pos_base.len() < seq_len {
-        while st.pos_base.len() < seq_len {
-            st.pos_base.push([0, 0, 0, 0, 0, 0]);
-        }
-    }
-    let mut bc: [u64; 6] = [0, 0, 0, 0, 0, 0];
     let mut sum: usize = 0;
     let glen: usize = if seq_len > 1000 {
         (seq_len / 1000) * 1000
@@ -1951,85 +2222,40 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
     } else {
         seq_len
     };
-    let track_gc_prefix = glen != seq_len && glen > 0;
-    let mut gc_prefix: u64 = 0;
     if qual_len == seq_len && qual_len > 0 {
         if st.qual_positions < qual_len {
             st.qual_positions = qual_len;
-            let need = qual_len * QUAL_MAX;
-            if st.qual_flat.len() < need {
-                st.qual_flat.resize(need, 0);
-            }
-            let bneed = qual_len * 128;
+        }
+        let need = qual_len * QUAL_MAX;
+        let use_bins = seq_len >= 512;
+        if use_bins {
+            let bneed = qual_len * 64;
             if st.qual_bins.len() < bneed {
                 st.qual_bins.resize(bneed, 0);
             }
-        }
-        let mut off = 0usize;
-        let mut boff = 0usize;
-        let use_bins = seq_len >= 512;
-        if track_gc_prefix {
-            if use_bins {
-                for i in 0..seq_len {
-                    let code = BASE_CODE[seq[i] as usize] as usize;
-                    bc[code] += 1;
-                    st.pos_base[i][code] += 1;
-                    if i < glen && (code == 2 || code == 3) {
-                        gc_prefix += 1;
-                    }
-                    let ch = qual[i] as usize;
-                    if ch < st.lowest_char {
-                        st.lowest_char = ch;
-                    }
-                    if ch < 128 {
-                        st.qual_bins[boff + ch] += 1;
-                    } else {
-                        st.qual_flat[off + ch] += 1;
-                    }
-                    off += QUAL_MAX;
-                    boff += 128;
-                    sum += ch;
-                }
-            } else {
-                for i in 0..seq_len {
-                    let code = BASE_CODE[seq[i] as usize] as usize;
-                    bc[code] += 1;
-                    st.pos_base[i][code] += 1;
-                    if i < glen && (code == 2 || code == 3) {
-                        gc_prefix += 1;
-                    }
-                    let ch = qual[i] as usize;
-                    if ch < st.lowest_char {
-                        st.lowest_char = ch;
-                    }
-                    st.qual_flat[off + ch] += 1;
-                    off += QUAL_MAX;
-                    sum += ch;
-                }
-            }
-        } else if use_bins {
+            let mut boff = 0usize;
             for i in 0..seq_len {
-                let code = BASE_CODE[seq[i] as usize] as usize;
-                bc[code] += 1;
-                st.pos_base[i][code] += 1;
                 let ch = qual[i] as usize;
                 if ch < st.lowest_char {
                     st.lowest_char = ch;
                 }
-                if ch < 128 {
-                    st.qual_bins[boff + ch] += 1;
+                if ch >= 32 && ch < 96 {
+                    st.qual_bins[boff + ch - 32] += 1;
                 } else {
-                    st.qual_flat[off + ch] += 1;
+                    if st.qual_flat.len() < need {
+                        st.qual_flat.resize(need, 0);
+                    }
+                    st.qual_flat[i * QUAL_MAX + ch] += 1;
                 }
-                off += QUAL_MAX;
-                boff += 128;
+                boff += 64;
                 sum += ch;
             }
         } else {
+            if st.qual_flat.len() < need {
+                st.qual_flat.resize(need, 0);
+            }
+            let mut off = 0usize;
             for i in 0..seq_len {
-                let code = BASE_CODE[seq[i] as usize] as usize;
-                bc[code] += 1;
-                st.pos_base[i][code] += 1;
                 let ch = qual[i] as usize;
                 if ch < st.lowest_char {
                     st.lowest_char = ch;
@@ -2051,35 +2277,45 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
         if qual_len > 0 {
             if st.qual_positions < qual_len {
                 st.qual_positions = qual_len;
-                let need = qual_len * QUAL_MAX;
-                if st.qual_flat.len() < need {
-                    st.qual_flat.resize(need, 0);
-                }
-                let bneed = qual_len * 128;
+            }
+            let need = qual_len * QUAL_MAX;
+            let use_bins = seq_len >= 512;
+            if use_bins {
+                let bneed = qual_len * 64;
                 if st.qual_bins.len() < bneed {
                     st.qual_bins.resize(bneed, 0);
                 }
-            }
-            let mut off = 0usize;
-            let mut boff = 0usize;
-            let use_bins = seq_len >= 512;
-            for i in 0..qual_len {
-                let ch = qual[i] as usize;
-                if ch < st.lowest_char {
-                    st.lowest_char = ch;
-                }
-                if use_bins {
-                    if ch < 128 {
-                        st.qual_bins[boff + ch] += 1;
-                    } else {
-                        st.qual_flat[off + ch] += 1;
+                let mut boff = 0usize;
+                for i in 0..qual_len {
+                    let ch = qual[i] as usize;
+                    if ch < st.lowest_char {
+                        st.lowest_char = ch;
                     }
-                    boff += 128;
-                } else {
-                    st.qual_flat[off + ch] += 1;
+                    if ch >= 32 && ch < 96 {
+                        st.qual_bins[boff + ch - 32] += 1;
+                    } else {
+                        if st.qual_flat.len() < need {
+                            st.qual_flat.resize(need, 0);
+                        }
+                        st.qual_flat[i * QUAL_MAX + ch] += 1;
+                    }
+                    boff += 64;
+                    sum += ch;
                 }
-                off += QUAL_MAX;
-                sum += ch;
+            } else {
+                if st.qual_flat.len() < need {
+                    st.qual_flat.resize(need, 0);
+                }
+                let mut off = 0usize;
+                for i in 0..qual_len {
+                    let ch = qual[i] as usize;
+                    if ch < st.lowest_char {
+                        st.lowest_char = ch;
+                    }
+                    st.qual_flat[off + ch] += 1;
+                    off += QUAL_MAX;
+                    sum += ch;
+                }
             }
             let avg = sum / qual_len;
             st.avg_qual[avg] += 1;
@@ -2090,31 +2326,8 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
                 }
             }
         }
-        if track_gc_prefix {
-            for i in 0..seq_len {
-                let code = BASE_CODE[seq[i] as usize] as usize;
-                bc[code] += 1;
-                st.pos_base[i][code] += 1;
-                if i < glen && (code == 2 || code == 3) {
-                    gc_prefix += 1;
-                }
-            }
-        } else {
-            for i in 0..seq_len {
-                let code = BASE_CODE[seq[i] as usize] as usize;
-                bc[code] += 1;
-                st.pos_base[i][code] += 1;
-            }
-        }
     }
-    st.ca += bc[1];
-    st.cc += bc[2];
-    st.cg += bc[3];
-    st.ct += bc[4];
-    cg = bc[3];
-    cc = bc[2];
-
-    let gc_for_glen: u64 = if glen == seq_len { cg + cc } else { gc_prefix };
+    let gc_for_glen = add_vbase_record(st, seq, glen);
     add_gc_record(st, glen, gc_for_glen as usize);
     add_adapter_record(st, seq);
     add_tile_record(st, header, qual);
@@ -2170,7 +2383,7 @@ fn add_group_core(st: &mut Stats, seq: &[u8], qual: &[u8], filtered: bool) {
             if st.qual_flat.len() < need {
                 st.qual_flat.resize(need, 0);
             }
-            let bneed = qual_len * 128;
+            let bneed = qual_len * 64;
             if st.qual_bins.len() < bneed {
                 st.qual_bins.resize(bneed, 0);
             }
@@ -2184,13 +2397,13 @@ fn add_group_core(st: &mut Stats, seq: &[u8], qual: &[u8], filtered: bool) {
                 if ch < st.lowest_char {
                     st.lowest_char = ch;
                 }
-                if ch < 128 {
-                    st.qual_bins[boff + ch] += 1;
+                if ch >= 32 && ch < 96 {
+                    st.qual_bins[boff + ch - 32] += 1;
                 } else {
                     st.qual_flat[off + ch] += 1;
                 }
                 off += QUAL_MAX;
-                boff += 128;
+                boff += 64;
                 sum += ch;
             }
         } else {
@@ -2221,7 +2434,7 @@ fn add_group_core(st: &mut Stats, seq: &[u8], qual: &[u8], filtered: bool) {
                 if st.qual_flat.len() < need {
                     st.qual_flat.resize(need, 0);
                 }
-                let bneed = qual_len * 128;
+                let bneed = qual_len * 64;
                 if st.qual_bins.len() < bneed {
                     st.qual_bins.resize(bneed, 0);
                 }
@@ -2256,11 +2469,6 @@ fn add_group_content_gc(st: &mut Stats, seq: &[u8], filtered: bool) {
         st.ct += bc[4];
         return;
     }
-    if st.pos_base.len() < seq_len {
-        while st.pos_base.len() < seq_len {
-            st.pos_base.push([0, 0, 0, 0, 0, 0]);
-        }
-    }
     let glen: usize = if seq_len > 1000 {
         (seq_len / 1000) * 1000
     } else if seq_len > 100 {
@@ -2268,35 +2476,8 @@ fn add_group_content_gc(st: &mut Stats, seq: &[u8], filtered: bool) {
     } else {
         seq_len
     };
-    let gc_flag: [u64; 6] = [0, 0, 1, 1, 0, 0];
-    let track = glen != seq_len && glen > 0;
-    let mut bc: [u64; 6] = [0, 0, 0, 0, 0, 0];
-    let mut gc_glen: u64 = 0;
-    if track {
-        for i in 0..glen {
-            let code = BASE_CODE[seq[i] as usize] as usize;
-            bc[code] += 1;
-            st.pos_base[i][code] += 1;
-            gc_glen += gc_flag[code];
-        }
-        for i in glen..seq_len {
-            let code = BASE_CODE[seq[i] as usize] as usize;
-            bc[code] += 1;
-            st.pos_base[i][code] += 1;
-        }
-    } else {
-        for i in 0..seq_len {
-            let code = BASE_CODE[seq[i] as usize] as usize;
-            bc[code] += 1;
-            st.pos_base[i][code] += 1;
-            gc_glen += gc_flag[code];
-        }
-    }
-    st.ca += bc[1];
-    st.cc += bc[2];
-    st.cg += bc[3];
-    st.ct += bc[4];
-    add_gc_record(st, glen, gc_glen as usize);
+    let gc_for_glen = add_vbase_record(st, seq, glen);
+    add_gc_record(st, glen, gc_for_glen as usize);
 }
 
 fn add_record_subset(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool, groups: u8) {
@@ -2311,6 +2492,8 @@ fn add_record_subset(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kme
     }
     if (groups & 4) != 0 {
         add_adapter_record(st, seq);
+    }
+    if (groups & 16) != 0 {
         add_dup_record(st, seq, dup_len);
     }
     if (groups & 8) != 0 {
@@ -2324,9 +2507,10 @@ fn add_record_subset(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kme
 fn run_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, limits: &Limits, kmers_on: bool, dup_len: usize, casava_filter: bool, threads: usize) -> Result<Stats, String> {
     let n = if threads > 4 { 4 } else { threads };
     let mut masks: Vec<u8> = vec![0u8; n];
+    let group_bits: [u8; 4] = [1, 2, 4 | 16, 8];
     for g in 0..4 {
         let w = g % n;
-        masks[w] |= 1u8 << g;
+        masks[w] |= group_bits[g];
     }
     let mut handles: Vec<std::thread::JoinHandle<(Stats, Result<(), String>)>> = Vec::new();
     for wi in 0..n {
@@ -2381,6 +2565,7 @@ fn run_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, limits:
             None => return Err(String::from("stats worker failed")),
         }
     }
+    flush_vbase(&mut workers[1usize % n]);
     let w0 = 0usize;
     let w1 = 1usize % n;
     let w2 = 2usize % n;
@@ -2501,6 +2686,21 @@ fn new_stats_with_adapters(adapters: &Vec<(String, Vec<u8>)>) -> Stats {
             st.adapter_bp = true;
         }
     }
+    if adapters.len() == 6 {
+        let mut is_default = true;
+        for a in 0..6 {
+            if adapters[a].1.len() != ADAPTERS[a].len() {
+                is_default = false;
+            } else {
+                for k in 0..adapters[a].1.len() {
+                    if adapters[a].1[k] != ADAPTERS[a][k] {
+                        is_default = false;
+                    }
+                }
+            }
+        }
+        st.adapter_simd_default = is_default;
+    }
     st
 }
 
@@ -2517,6 +2717,7 @@ fn load_u64(data: &[u8], i: usize) -> u64 {
         | ((data[i + 7] as u64) << 56)
 }
 
+#[inline(always)]
 fn find_newline(data: &[u8], start: usize) -> usize {
     let n = data.len();
     let nl = u8x32::splat(b'\n');
@@ -2606,7 +2807,156 @@ fn next_line_bounds(data: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-fn parse_into(st: &mut Stats, data: &mut [u8], kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
+/// Chunk-parallel record fold: integer-additive base/quality/position/adapter
+/// statistics plus per-read GC pairs (replayed in order at merge time).
+/// Duplication/tile/kmer run on a separate sidecar worker over the whole file.
+fn add_record_chunk(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], dup_len: usize, filtered: bool) {
+    let seq_len = seq.len();
+    let qual_len = qual.len();
+    st.n_seqs += 1;
+    st.total_bases += seq_len as u64;
+    if st.n_seqs == 1 {
+        st.min_len = seq_len as u64;
+        st.max_len = seq_len as u64;
+    } else {
+        if (seq_len as u64) < st.min_len {
+            st.min_len = seq_len as u64;
+        }
+        if (seq_len as u64) > st.max_len {
+            st.max_len = seq_len as u64;
+        }
+    }
+    if filtered {
+        let mut bc: [u64; 6] = [0, 0, 0, 0, 0, 0];
+        for i in 0..seq_len {
+            let code = BASE_CODE[seq[i] as usize] as usize;
+            bc[code] += 1;
+        }
+        st.ca += bc[1];
+        st.cc += bc[2];
+        st.cg += bc[3];
+        st.ct += bc[4];
+        for i in 0..qual_len {
+            let ch = qual[i] as usize;
+            if ch < st.lowest_char {
+                st.lowest_char = ch;
+            }
+        }
+        return;
+    }
+    if st.len_counts.len() <= seq_len {
+        st.len_counts.resize(seq_len + 1, 0);
+    }
+    st.len_counts[seq_len] += 1;
+    let glen: usize = if seq_len > 1000 {
+        (seq_len / 1000) * 1000
+    } else if seq_len > 100 {
+        (seq_len / 100) * 100
+    } else {
+        seq_len
+    };
+    let mut sum: usize = 0;
+    if qual_len == seq_len && qual_len > 0 {
+        if st.qual_positions < qual_len {
+            st.qual_positions = qual_len;
+        }
+        let need = qual_len * QUAL_MAX;
+        let use_bins = seq_len >= 512;
+        if use_bins {
+            let bneed = qual_len * 64;
+            if st.qual_bins.len() < bneed {
+                st.qual_bins.resize(bneed, 0);
+            }
+            let mut boff = 0usize;
+            for i in 0..seq_len {
+                let ch = qual[i] as usize;
+                if ch < st.lowest_char {
+                    st.lowest_char = ch;
+                }
+                if ch >= 32 && ch < 96 {
+                    st.qual_bins[boff + ch - 32] += 1;
+                } else {
+                    if st.qual_flat.len() < need {
+                        st.qual_flat.resize(need, 0);
+                    }
+                    st.qual_flat[i * QUAL_MAX + ch] += 1;
+                }
+                boff += 64;
+                sum += ch;
+            }
+        } else {
+            if st.qual_flat.len() < need {
+                st.qual_flat.resize(need, 0);
+            }
+            let mut off = 0usize;
+            for i in 0..seq_len {
+                let ch = qual[i] as usize;
+                if ch < st.lowest_char {
+                    st.lowest_char = ch;
+                }
+                st.qual_flat[off + ch] += 1;
+                off += QUAL_MAX;
+                sum += ch;
+            }
+        }
+        let avg = sum / seq_len;
+        st.avg_qual[avg] += 1;
+    } else {
+        if qual_len > 0 {
+            if st.qual_positions < qual_len {
+                st.qual_positions = qual_len;
+            }
+            let need = qual_len * QUAL_MAX;
+            let use_bins = seq_len >= 512;
+            if use_bins {
+                let bneed = qual_len * 64;
+                if st.qual_bins.len() < bneed {
+                    st.qual_bins.resize(bneed, 0);
+                }
+                let mut boff = 0usize;
+                for i in 0..qual_len {
+                    let ch = qual[i] as usize;
+                    if ch < st.lowest_char {
+                        st.lowest_char = ch;
+                    }
+                    if ch >= 32 && ch < 96 {
+                        st.qual_bins[boff + ch - 32] += 1;
+                    } else {
+                        if st.qual_flat.len() < need {
+                            st.qual_flat.resize(need, 0);
+                        }
+                        st.qual_flat[i * QUAL_MAX + ch] += 1;
+                    }
+                    boff += 64;
+                    sum += ch;
+                }
+            } else {
+                if st.qual_flat.len() < need {
+                    st.qual_flat.resize(need, 0);
+                }
+                let mut off = 0usize;
+                for i in 0..qual_len {
+                    let ch = qual[i] as usize;
+                    if ch < st.lowest_char {
+                        st.lowest_char = ch;
+                    }
+                    st.qual_flat[off + ch] += 1;
+                    off += QUAL_MAX;
+                    sum += ch;
+                }
+            }
+            let avg = sum / qual_len;
+            st.avg_qual[avg] += 1;
+        }
+    }
+    let gc_for_glen = add_vbase_record(st, seq, glen);
+    if glen > 0 {
+        st.gc_pairs.push(((glen as u64) << 32) | (gc_for_glen & 0xffff_ffffu64));
+    }
+    add_adapter_record(st, seq);
+}
+
+fn parse_into(st: &mut Stats, data: &mut [u8], groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
     let mut pos = 0usize;
     let mut line_no: u64 = 0;
     loop {
@@ -2672,8 +3022,363 @@ fn parse_into(st: &mut Stats, data: &mut [u8], kmers_on: bool, dup_len: usize, c
         if casava_filter && find_subslice(&data[hstart..hend], b":Y:").is_some() {
             filtered = true;
         }
-        add_record_seq(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered);
+        if groups == 0 {
+            add_record_seq(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered);
+        } else if groups == 32 {
+            add_record_chunk(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], dup_len, filtered);
+        } else {
+            add_record_subset(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered, groups);
+        }
     }
+}
+
+
+fn split_fastq_chunks(path: &str, target: usize) -> Option<Vec<(usize, usize)>> {
+    let mut f = match fs::File::open(path) {
+        Ok(x) => x,
+        Err(_) => return None,
+    };
+    let size = match fs::metadata(path) {
+        Ok(md) => md.len() as usize,
+        Err(_) => return None,
+    };
+    if size == 0 {
+        return None;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut base = 0usize;
+    let mut line_no: u64 = 0;
+    let mut line_has = false;
+    let mut last = 0usize;
+    loop {
+        let n = match f.read(buf.as_mut_slice()) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(_) => return None,
+        };
+        let slice = buf.as_slice();
+        let mut start = 0usize;
+        while start < n {
+            let j = find_newline(slice, start);
+            if j >= n {
+                let mut k = start;
+                while k < n {
+                    if slice[k] != b'\r' {
+                        line_has = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                break;
+            }
+            if !line_has && (j == start || (j == start + 1 && slice[start] == b'\r')) {
+                return None; // empty line: fall back to serial parser semantics
+            }
+            line_no += 1;
+            if line_no % 4 == 0 {
+                let boundary = base + j + 1;
+                if boundary - last >= target {
+                    ranges.push((last, boundary));
+                    last = boundary;
+                }
+            }
+            line_has = false;
+            start = j + 1;
+        }
+        base += n;
+    }
+    if line_has {
+        line_no += 1;
+        if line_no % 4 != 0 {
+            return None;
+        }
+        if size - last >= target {
+            ranges.push((last, size));
+            last = size;
+        }
+    }
+    if line_no == 0 || line_no % 4 != 0 {
+        return None;
+    }
+    if last < size {
+        ranges.push((last, size));
+    }
+    if ranges.len() == 0 {
+        return None;
+    }
+    Some(ranges)
+}
+
+fn merge_gc_pairs(fin: &mut Stats, pairs: &Vec<u64>) {
+    let mut cached_glen: usize = 0;
+    let mut cached_idx: usize = 0;
+    let mut have_cache = false;
+    for i in 0..pairs.len() {
+        let pair = pairs[i];
+        let glen = (pair >> 32) as usize;
+        let gc = (pair & 0xffff_ffffu64) as usize;
+        if glen == 0 {
+            continue;
+        }
+        let mut idx: usize = 0;
+        if !(have_cache && glen == cached_glen) {
+            let mut found = false;
+            for k in 0..fin.gc_models.len() {
+                if fin.gc_models[k].0 == glen {
+                    idx = k;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let w = gc_model_weights(glen);
+                fin.gc_models.push((glen, w));
+                idx = fin.gc_models.len() - 1;
+            }
+            cached_glen = glen;
+            cached_idx = idx;
+            have_cache = true;
+        } else {
+            idx = cached_idx;
+        }
+        let (lo, hi) = gc_pct_range(gc, glen);
+        for p in lo..=hi {
+            let inc = fin.gc_models[idx].1[p];
+            fin.gc_dist[p] += inc;
+        }
+    }
+}
+
+fn merge_chunk_into(fin: &mut Stats, chunk: &mut Stats) {
+    let cn = chunk.n_seqs;
+    if cn > 0 {
+        if fin.n_seqs == 0 {
+            fin.min_len = chunk.min_len;
+            fin.max_len = chunk.max_len;
+        } else {
+            if chunk.min_len < fin.min_len {
+                fin.min_len = chunk.min_len;
+            }
+            if chunk.max_len > fin.max_len {
+                fin.max_len = chunk.max_len;
+            }
+        }
+        fin.n_seqs += cn;
+        fin.total_bases += chunk.total_bases;
+        fin.ca += chunk.ca;
+        fin.cc += chunk.cc;
+        fin.cg += chunk.cg;
+        fin.ct += chunk.ct;
+        if chunk.lowest_char < fin.lowest_char {
+            fin.lowest_char = chunk.lowest_char;
+        }
+        if chunk.qual_positions > fin.qual_positions {
+            fin.qual_positions = chunk.qual_positions;
+        }
+        let need = fin.qual_positions * QUAL_MAX;
+        if fin.qual_flat.len() < need {
+            fin.qual_flat.resize(need, 0);
+        }
+        for i in 0..chunk.qual_flat.len() {
+            let v = chunk.qual_flat[i];
+            if v != 0 {
+                fin.qual_flat[i] += v;
+            }
+        }
+        let bpos = chunk.qual_bins.len() / 64;
+        for pos in 0..bpos {
+            let bbase = pos * 64;
+            let fbase = pos * QUAL_MAX + 32;
+            for q in 0..64 {
+                let v = chunk.qual_bins[bbase + q];
+                if v != 0 {
+                    fin.qual_flat[fbase + q] += v as u64;
+                }
+            }
+        }
+        for k in 0..QUAL_MAX {
+            fin.avg_qual[k] += chunk.avg_qual[k];
+        }
+        let pb = chunk.pos_base.len();
+        if fin.pos_base.len() < pb {
+            while fin.pos_base.len() < pb {
+                fin.pos_base.push([0, 0, 0, 0, 0, 0]);
+            }
+        }
+        for i in 0..pb {
+            for c in 0..6 {
+                fin.pos_base[i][c] += chunk.pos_base[i][c];
+            }
+        }
+        let lc = chunk.len_counts.len();
+        if fin.len_counts.len() < lc {
+            fin.len_counts.resize(lc, 0);
+        }
+        for i in 0..lc {
+            fin.len_counts[i] += chunk.len_counts[i];
+        }
+        for a in 0..fin.adapter_positions.len() {
+            let cl = chunk.adapter_positions[a].len();
+            if fin.adapter_positions[a].len() < cl {
+                fin.adapter_positions[a].resize(cl, 0);
+            }
+            for i in 0..cl {
+                fin.adapter_positions[a][i] += chunk.adapter_positions[a][i];
+            }
+        }
+        if chunk.adapter_longest_seq > fin.adapter_longest_seq {
+            fin.adapter_longest_seq = chunk.adapter_longest_seq;
+        }
+        merge_gc_pairs(fin, &chunk.gc_pairs);
+    }
+    fin.qual_bins_pending = 0;
+}
+
+fn merge_sidecar_into(fin: &mut Stats, side: &mut Stats) {
+    fin.dup_key_data = std::mem::take(&mut side.dup_key_data);
+    fin.dup_key_off = std::mem::take(&mut side.dup_key_off);
+    fin.dup_key_len = std::mem::take(&mut side.dup_key_len);
+    fin.dup_counts = std::mem::take(&mut side.dup_counts);
+    fin.dup_next = std::mem::take(&mut side.dup_next);
+    fin.dup_heads = std::mem::take(&mut side.dup_heads);
+    fin.dup_total = side.dup_total;
+    fin.dup_unique = side.dup_unique;
+    fin.dup_frozen = side.dup_frozen;
+    fin.dup_count_at_limit = side.dup_count_at_limit;
+    fin.tile_ignore = side.tile_ignore;
+    fin.tile_total = side.tile_total;
+    fin.tile_split_pos = side.tile_split_pos;
+    fin.tile_current_len = side.tile_current_len;
+    fin.tile_hists = std::mem::take(&mut side.tile_hists);
+    fin.kmer_skip = side.kmer_skip;
+    fin.kmer_longest = side.kmer_longest;
+    fin.kmer_totals = std::mem::take(&mut side.kmer_totals);
+    fin.kmer_entries = std::mem::take(&mut side.kmer_entries);
+    fin.kmer_lookup = std::mem::take(&mut side.kmer_lookup);
+}
+
+fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, limits: &Limits, kmers_on: bool, dup_len: usize, casava_filter: bool, threads: usize) -> Result<Stats, String> {
+    let size = match fs::metadata(path) {
+        Ok(md) => md.len() as usize,
+        Err(_) => 0,
+    };
+    if threads >= 3 && size >= 1024 * 1024 {
+        if let Some(ranges) = split_fastq_chunks(path, 16 * 1024 * 1024) {
+            let chunk_workers = if threads > 1 { threads - 1 } else { 1 };
+            let path_s = String::from(path);
+            let ad_s = clone_adapters(adapter_defs);
+            let lim_s = clone_limits(limits);
+            let side_h = std::thread::spawn(move || -> (Stats, Result<(), String>) {
+                let mut sst = new_stats_with_adapters(&ad_s);
+                sst.limits = lim_s;
+                let f = match fs::File::open(path_s.as_str()) {
+                    Ok(x) => x,
+                    Err(_) => return (sst, Err(String::from("file open failed"))),
+                };
+                let res = parse_stream_file(&mut sst, f, Vec::new(), 8 | 16, kmers_on, dup_len, casava_filter);
+                (sst, res)
+            });
+            let mut fin = new_stats_with_adapters(adapter_defs);
+            fin.limits = clone_limits(limits);
+            let mut ok = true;
+            let mut errmsg = String::new();
+            let mut idx = 0usize;
+            while idx < ranges.len() && ok {
+                let mut end = idx + chunk_workers;
+                if end > ranges.len() {
+                    end = ranges.len();
+                }
+                let mut chs: Vec<std::thread::JoinHandle<(Stats, Result<(), String>)>> = Vec::new();
+                for ci in idx..end {
+                    let (a, b) = ranges[ci];
+                    let p = String::from(path);
+                    let ad = clone_adapters(adapter_defs);
+                    let lim = clone_limits(limits);
+                    let h = std::thread::spawn(move || -> (Stats, Result<(), String>) {
+                        let mut wst = new_stats_with_adapters(&ad);
+                        wst.limits = lim;
+                        let mut f = match fs::File::open(p.as_str()) {
+                            Ok(x) => x,
+                            Err(_) => return (wst, Err(String::from("file open failed"))),
+                        };
+                        if f.seek(SeekFrom::Start(a as u64)).is_err() {
+                            return (wst, Err(String::from("file seek failed")));
+                        }
+                        let len = b - a;
+                        let mut buf = vec![0u8; len];
+                        let mut got = 0usize;
+                        while got < len {
+                            match f.read(&mut buf[got..len]) {
+                                Ok(0) => break,
+                                Ok(k) => got += k,
+                                Err(_) => return (wst, Err(String::from("file read failed"))),
+                            }
+                        }
+                        if got < len {
+                            return (wst, Err(String::from("short read in chunk")));
+                        }
+                        let res = parse_into(&mut wst, buf.as_mut_slice(), 32, kmers_on, dup_len, casava_filter);
+                        flush_vbase(&mut wst);
+                        (wst, res)
+                    });
+                    chs.push(h);
+                }
+                while chs.len() > 0 {
+                    let h = chs.remove(0);
+                    match h.join() {
+                        Ok(mut pair) => {
+                            match pair.1 {
+                                Ok(()) => {
+                                    if ok {
+                                        merge_chunk_into(&mut fin, &mut pair.0);
+                                    }
+                                }
+                                Err(e) => {
+                                    if ok {
+                                        ok = false;
+                                        errmsg = e;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if ok {
+                                ok = false;
+                                errmsg = String::from("chunk worker panicked");
+                            }
+                        }
+                    }
+                }
+                idx = end;
+            }
+            let side_join = side_h.join();
+            if !ok {
+                return Err(errmsg);
+            }
+            match side_join {
+                Ok(mut pair) => {
+                    match pair.1 {
+                        Ok(()) => {
+                            merge_sidecar_into(&mut fin, &mut pair.0);
+                            return Ok(fin);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(_) => return Err(String::from("sidecar worker panicked")),
+            }
+        }
+    }
+    // Fallback: serial fresh Stats (small files, stdin-like anomalies, blank lines, etc.)
+    let mut wst = new_stats_with_adapters(adapter_defs);
+    wst.limits = clone_limits(limits);
+    let f = match fs::File::open(path) {
+        Ok(x) => x,
+        Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
+    };
+    parse_stream_file(&mut wst, f, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
+    Ok(wst)
 }
 
 fn parse_stream_rx(st: &mut Stats, rx: std::sync::mpsc::Receiver<(Vec<u8>, usize)>, free_tx: std::sync::mpsc::SyncSender<Vec<u8>>, prefix: Vec<u8>, groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
@@ -4021,7 +4726,7 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
             } else {
                 decoded = data;
             }
-            match parse_into(&mut st, decoded.as_mut_slice(), do_kmers, opts.dup_length, casava_filter) {
+            match parse_into(&mut st, decoded.as_mut_slice(), 0, do_kmers, opts.dup_length, casava_filter) {
                 Ok(_) => {}
                 Err(msg) => {
                     eprintln!("Failed to process file {}", display_name);
@@ -4052,7 +4757,7 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
             let magic_gz = n_magic == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
             let is_gz = ends_with_gz(path) || ends_with_gz(pdisplay.as_str()) || magic_gz;
             if !is_gz && opts.single_stats_parallel && files.len() == 1 && !is_stdin {
-                match run_parallel_stats(path, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.threads) {
+                match run_chunk_parallel_stats(path, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.threads) {
                     Ok(merged) => {
                         st = merged;
                     }
@@ -4092,6 +4797,8 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
         }
     }
 
+    flush_vbase(&mut st);
+    finalize_pos_base(&mut st);
     flush_qual_bins(&mut st);
     if st.qual_positions > 0 {
         let mut hist: Vec<Vec<u64>> = Vec::new();
@@ -4530,7 +5237,7 @@ fn run() -> u8 {
             let gfiles = all_groups[gi].1.clone();
             let first = gfiles[0].clone();
             let mut o_local = clone_opts(&opts);
-            o_local.single_stats_parallel = opts.threads >= 4 && all_groups.len() == 1 && !use_stdin;
+            o_local.single_stats_parallel = opts.threads >= 3 && all_groups.len() == 1 && !use_stdin;
             let rc = process_group(&gfiles, use_stdin, display.as_str(), first.as_str(), &o_local);
             if rc != 0 {
                 something_failed = true;

@@ -132,6 +132,13 @@ def main():
                    modules_only(os.path.join(op, "t_fastqc", "fastqc_data.txt")) ==
                    modules_only(os.path.join(og, "t_fastqc", "fastqc_data.txt")))
         ok &= check("streaming gzip output equals plain (multi-chunk)", same_gz)
+        # same >1MB plain file also exercises record-chunk parallel path
+        o4 = os.path.join(gd, "o4"); os.mkdir(o4)
+        r4 = run(["-t", "4", "--outdir", o4, pf])
+        same_chunk = (rp.returncode == 0 and r4.returncode == 0 and
+                      open(os.path.join(op, "t_fastqc", "fastqc_data.txt"), "rb").read() ==
+                      open(os.path.join(o4, "t_fastqc", "fastqc_data.txt"), "rb").read())
+        ok &= check("record-chunk -t4 equals -t1 (>1MB plain)", same_chunk)
 
         # 6. lowercase input produces identical output to uppercase
         du = os.path.join(root, "iu"); os.mkdir(du)
