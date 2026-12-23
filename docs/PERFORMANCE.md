@@ -49,14 +49,14 @@
 
 | 工具 | 短读 `bench1g` | 长读 `long1g` |
 |---|---:|---:|
-| **rtqc** | **601.7 MB/s** | **940.9 MB/s** |
+| **rtqc** | **615.2 MB/s** | **950.4 MB/s** |
 | Sequali 1.0.2 | 353.2 MB/s | 291.6 MB/s |
 | FastQC-Rust v1.1.1 | 331.7 MB/s | 400.9 MB/s |
 | Java FastQC v0.13.0 | 25.0 MB/s（53MB 文件测） | 7.5 MB/s |
 
-长读场景 rtqc 同样超过 Sequali（940.9 vs 291.6 MB/s）和 FastQC-Rust（940.9 vs 400.9 MB/s）。
+长读场景 rtqc 同样超过 Sequali（950.4 vs 291.6 MB/s）和 FastQC-Rust（950.4 vs 400.9 MB/s）。
 
-单文件 `-t4` 记录切块数据并行（单遍读取）：短读 **1436.8 MB/s**（2.39×）、长读 **1571.9 MB/s**（1.67×）；`-t2` 短读 685.7 MB/s，长读走串行快路径 **956.9 MB/s**（避免单 worker+sidecar 的长读内存争用）。
+单文件 `-t4` 记录切块数据并行（单遍读取）：短读 **1617.3 MB/s**（2.63×）、长读 **2274.9 MB/s**（2.39×）；`-t2` 短读 831.9 MB/s，长读走串行快路径 945.6 MB/s。
 
 ## 4. 531 MB 十文件套件（热缓存）
 
@@ -96,9 +96,10 @@ Rattle zlib 比 zlib-rs 0.6.6 快约 **15%**（569.6 vs 493.5 MB/s）。
   支持多成员 gzip、stored/fixed/dynamic DEFLATE，slice-by-8 CRC32 与 ISIZE 校验；
   Huffman 解码表改两级（10 位主表 + 按前缀二级表），输出缓冲预留 `CHUNK+258` 避免匹配触发扩容
 - 单文件 `-t2/-t4` 统计并行：≥1MB 纯文本文件由单个 reader 一次读入并按 4 行记录边界切 16MB 块，
-  同时分发给 chunk workers（核心统计）与 dup/tile/kmer sidecar；整数统计直接合并，GC 按块内顺序重放，
+  通过 `Arc<Vec<u8>>` 无拷贝共享给常驻 chunk workers（核心统计）与 dup/tile/kmer sidecar；worker 常驻并复用 Stats，
+  结束只合并一次；各块 GC pair 带块号流式重放以保持 f64 顺序；只读解析在遇到小写序列时才复制记录前缀。
   行号带文件基准行（错误消息与串行一致），不再预扫/重复读文件；记录间空行只计行号不打断 4 行切块，
-  尾部空行不再触发串行重做；1GB 短读 601.7 → 1436.8 MB/s、长读 940.9 → 1571.9 MB/s
+  尾部空行不再触发串行重做；1GB 短读 615.2 → 1617.3 MB/s、长读 950.4 → 2274.9 MB/s
 - `--limits` 阈值/ignore 解析、`--casava` 过滤分母修正、未知选项报错、流式解析错误时关闭通道避免死锁
 - `--min_length`/`--max_length` 实现长度过滤（与 Java 一致），`-f/--format` 仅接受 fastq 否则报错，`-k` 等未知选项报错不再吞参数
 - 接头 enrichment 改差分数组（命中只 +1，渲染前前缀和），长读多 polyA 时由 O(read_len) 降为 O(1)

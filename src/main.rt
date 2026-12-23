@@ -20,6 +20,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::simd::prelude::*;
 
 mod core;
@@ -2651,6 +2652,12 @@ fn add_record_chunk(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], dup_
         }
         let avg = sum / seq_len;
         st.avg_qual[avg] += 1;
+        if use_bins {
+            st.qual_bins_pending += 1;
+            if st.qual_bins_pending >= 32768 {
+                flush_qual_bins(st);
+            }
+        }
     } else {
         if qual_len > 0 {
             if st.qual_positions < qual_len {
@@ -2697,6 +2704,12 @@ fn add_record_chunk(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], dup_
             }
             let avg = sum / qual_len;
             st.avg_qual[avg] += 1;
+            if use_bins {
+                st.qual_bins_pending += 1;
+                if st.qual_bins_pending >= 32768 {
+                    flush_qual_bins(st);
+                }
+            }
         }
     }
     let gc_for_glen = add_vbase_record(st, seq, glen);
@@ -2789,6 +2802,124 @@ fn parse_into(st: &mut Stats, data: &mut [u8], groups: u8, kmers_on: bool, dup_l
 }
 
 
+
+fn has_lower_prefix(data: &[u8], end: usize) -> bool {
+    let e = if end > data.len() { data.len() } else { end };
+    let sa = u8x32::splat(b'a');
+    let sz = u8x32::splat(b'z');
+    let mut i = 0usize;
+    while i + 32 <= e {
+        let v = u8x32::from_slice(&data[i..i + 32]);
+        if (v.simd_ge(sa) & v.simd_le(sz)).any() {
+            return true;
+        }
+        i += 32;
+    }
+    while i < e {
+        let b = data[i];
+        if b >= b'a' && b <= b'z' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn dispatch_record_raw(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool, groups: u8) {
+    if groups == 0 {
+        add_record_seq(st, header, seq, qual, kmers_on, dup_len, filtered);
+    } else if groups == 32 {
+        add_record_chunk(st, header, seq, qual, dup_len, filtered);
+    } else {
+        add_record_subset_simple(st, header, seq, qual, kmers_on, dup_len, filtered, groups);
+    }
+}
+
+fn add_record_shared(st: &mut Stats, header: &[u8], raw_seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool, groups: u8, up_len: usize) {
+    if has_lower_prefix(raw_seq, up_len) {
+        let mut tmp = raw_seq.to_vec();
+        uppercase_prefix(tmp.as_mut_slice(), 0, up_len);
+        dispatch_record_raw(st, header, tmp.as_slice(), qual, kmers_on, dup_len, filtered, groups);
+    } else {
+        dispatch_record_raw(st, header, raw_seq, qual, kmers_on, dup_len, filtered, groups);
+    }
+}
+
+fn parse_into_shared(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool, base_line: u64) -> Result<(), String> {
+    let mut pos = 0usize;
+    let mut line_no: u64 = base_line;
+    loop {
+        let mut hstart = 0usize;
+        let mut hend = 0usize;
+        let mut got = false;
+        loop {
+            match next_line_bounds(data, &mut pos) {
+                None => return Ok(()),
+                Some((s, e)) => {
+                    line_no += 1;
+                    if e > s {
+                        hstart = s;
+                        hend = e;
+                        got = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if data[hstart] != b'@' {
+            return Err(format!("ID line didn't start with '@' at line {}", line_no));
+        }
+        let (ss, se) = match next_line_bounds(data, &mut pos) {
+            None => return Err(String::from(TRUNC_MSG)),
+            Some(x) => {
+                line_no += 1;
+                x
+            }
+        };
+        let seq_len = se - ss;
+        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
+            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
+        {
+            // length-filtered reads are ignored by all modules
+            continue;
+        }
+        let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
+        if st.adapter_bp {
+            if dup_len > up_len {
+                up_len = dup_len;
+            }
+            if kmers_on && up_len < 500 {
+                up_len = 500;
+            }
+            if up_len > se - ss {
+                up_len = se - ss;
+            }
+        }
+        let (ms, me) = match next_line_bounds(data, &mut pos) {
+            None => return Err(String::from(TRUNC_MSG)),
+            Some(x) => {
+                line_no += 1;
+                x
+            }
+        };
+        if me == ms || data[ms] != b'+' {
+            let mid_s = String::from_utf8(data[ms..me].to_vec()).unwrap_or(String::new());
+            return Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, line_no));
+        }
+        let (qs, qe) = match next_line_bounds(data, &mut pos) {
+            None => return Err(String::from(TRUNC_MSG)),
+            Some(x) => {
+                line_no += 1;
+                x
+            }
+        };
+        let mut filtered = false;
+        if casava_filter && find_subslice(&data[hstart..hend], b":Y:").is_some() {
+            filtered = true;
+        }
+        add_record_shared(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered, groups, up_len);
+    }
+}
 
 struct ChunkReader {
     file: std::fs::File,
@@ -3105,6 +3236,51 @@ fn is_long_read_file(path: &str) -> bool {
     end - pos > 512
 }
 
+fn drain_gc_results(
+    res_rx: &std::sync::mpsc::Receiver<(usize, Vec<u64>, Result<(), String>)>,
+    fin: &mut Stats,
+    pending: &mut Vec<(usize, Vec<u64>)>,
+    next_gc: &mut usize,
+    first_err: &mut Option<String>,
+) {
+    loop {
+        match res_rx.try_recv() {
+            Ok(item) => {
+                let ci = item.0;
+                let gc = item.1;
+                match item.2 {
+                    Ok(()) => {
+                        pending.push((ci, gc));
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            *first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    loop {
+        let mut found: i64 = -1;
+        for i in 0..pending.len() {
+            if pending[i].0 == *next_gc {
+                found = i as i64;
+                break;
+            }
+        }
+        if found < 0 {
+            break;
+        }
+        let i = found as usize;
+        let gc = std::mem::take(&mut pending[i].1);
+        pending.remove(i);
+        merge_gc_pairs(fin, &gc);
+        *next_gc += 1;
+    }
+}
+
 fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, limits: &Limits, kmers_on: bool, dup_len: usize, casava_filter: bool, min_filter: u64, max_filter: u64, threads: usize) -> Result<Stats, String> {
     let size = match fs::metadata(path) {
         Ok(md) => md.len() as usize,
@@ -3112,8 +3288,6 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
     };
     if threads >= 2 && size >= 1024 * 1024 {
         if threads == 2 && is_long_read_file(path) {
-            // Short-term: one worker + sidecar contends on long-read memory traffic;
-            // serial stats is faster for -t2 on long reads.
             let mut wst = new_stats_with_adapters(adapter_defs);
             wst.limits = clone_limits(limits);
             wst.min_filter = min_filter;
@@ -3131,7 +3305,7 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
         };
         let mut reader = ChunkReader::new(f, 16 * 1024 * 1024);
         let chunk_workers = if threads > 1 { threads - 1 } else { 1 };
-        let (side_tx, side_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u64)>(2);
+        let (side_tx, side_rx) = std::sync::mpsc::sync_channel::<(Arc<Vec<u8>>, u64)>(2);
         let ad_s = clone_adapters(adapter_defs);
         let lim_s = clone_limits(limits);
         let side_h = std::thread::spawn(move || -> (Stats, Result<(), String>) {
@@ -3143,13 +3317,12 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
             loop {
                 match side_rx.recv() {
                     Ok(job) => {
-                        let mut buf = job.0;
+                        let buf = job.0;
                         let base_line = job.1;
-                        match parse_into(&mut sst, buf.as_mut_slice(), 8 | 16, kmers_on, dup_len, casava_filter, base_line) {
+                        match parse_into_shared(&mut sst, buf.as_slice(), 8 | 16, kmers_on, dup_len, casava_filter, base_line) {
                             Ok(()) => {}
                             Err(e) => {
                                 res = Err(e);
-                                break;
                             }
                         }
                     }
@@ -3158,15 +3331,52 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
             }
             (sst, res)
         });
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Vec<u64>, Result<(), String>)>();
+        let mut job_txs: Vec<std::sync::mpsc::SyncSender<(usize, Arc<Vec<u8>>, u64)>> = Vec::new();
+        let mut worker_handles: Vec<std::thread::JoinHandle<Stats>> = Vec::new();
+        for _wi in 0..chunk_workers {
+            let (jtx, jrx) = std::sync::mpsc::sync_channel::<(usize, Arc<Vec<u8>>, u64)>(2);
+            let ad = clone_adapters(adapter_defs);
+            let lim = clone_limits(limits);
+            let rtx = res_tx.clone();
+            let h = std::thread::spawn(move || -> Stats {
+                let mut wst = new_stats_with_adapters(&ad);
+                wst.limits = lim;
+                wst.min_filter = min_filter;
+                wst.max_filter = max_filter;
+                loop {
+                    match jrx.recv() {
+                        Ok(job) => {
+                            let idx = job.0;
+                            let buf = job.1;
+                            let base_line = job.2;
+                            let res = parse_into_shared(&mut wst, buf.as_slice(), 32, kmers_on, dup_len, casava_filter, base_line);
+                            let gc = std::mem::take(&mut wst.gc_pairs);
+                            if rtx.send((idx, gc, res)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                flush_vbase(&mut wst);
+                wst
+            });
+            job_txs.push(jtx);
+            worker_handles.push(h);
+        }
+        drop(res_tx);
         let mut fin = new_stats_with_adapters(adapter_defs);
         fin.limits = clone_limits(limits);
         fin.min_filter = min_filter;
         fin.max_filter = max_filter;
-        let mut handles: Vec<std::thread::JoinHandle<(Stats, Result<(), String>)>> = Vec::new();
-        let mut ok = true;
-        let mut errmsg = String::new();
+        let mut pending_gc: Vec<(usize, Vec<u64>)> = Vec::new();
+        let mut next_gc = 0usize;
+        let mut first_err: Option<String> = None;
+        let mut chunk_idx = 0usize;
+        let mut rr = 0usize;
         let mut fallback = false;
-        let mut side_send_failed = false;
+        let mut dispatch_err: Option<String> = None;
         loop {
             match reader.next_chunk() {
                 Ok(None) => break,
@@ -3175,84 +3385,53 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                     break;
                 }
                 Ok(Some((chunk, start_line))) => {
-                    let side_buf = chunk.clone();
-                    if side_tx.send((side_buf, start_line)).is_err() {
-                        side_send_failed = true;
+                    let arc = Arc::new(chunk);
+                    if side_tx.send((arc.clone(), start_line)).is_err() {
+                        dispatch_err = Some(String::from("sidecar worker closed unexpectedly"));
                         break;
                     }
-                    while handles.len() >= chunk_workers {
-                        let h = handles.remove(0);
-                        match h.join() {
-                            Ok(mut pair) => {
-                                match pair.1 {
-                                    Ok(()) => {
-                                        if ok {
-                                            merge_chunk_into(&mut fin, &mut pair.0);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if ok {
-                                            ok = false;
-                                            errmsg = e;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                if ok {
-                                    ok = false;
-                                    errmsg = String::from("chunk worker panicked");
-                                }
-                            }
-                        }
-                    }
-                    if !ok {
+                    if job_txs[rr].send((chunk_idx, arc, start_line)).is_err() {
+                        dispatch_err = Some(String::from("chunk worker closed unexpectedly"));
                         break;
                     }
-                    let ad = clone_adapters(adapter_defs);
-                    let lim = clone_limits(limits);
-                    let h = std::thread::spawn(move || -> (Stats, Result<(), String>) {
-                        let mut wst = new_stats_with_adapters(&ad);
-                        wst.limits = lim;
-                        wst.min_filter = min_filter;
-                        wst.max_filter = max_filter;
-                        let mut buf = chunk;
-                        let res = parse_into(&mut wst, buf.as_mut_slice(), 32, kmers_on, dup_len, casava_filter, start_line);
-                        flush_vbase(&mut wst);
-                        (wst, res)
-                    });
-                    handles.push(h);
-                }
-            }
-        }
-        while handles.len() > 0 {
-            let h = handles.remove(0);
-            match h.join() {
-                Ok(mut pair) => {
-                    match pair.1 {
-                        Ok(()) => {
-                            if ok {
-                                merge_chunk_into(&mut fin, &mut pair.0);
-                            }
-                        }
-                        Err(e) => {
-                            if ok {
-                                ok = false;
-                                errmsg = e;
-                            }
-                        }
+                    rr += 1;
+                    if rr >= chunk_workers {
+                        rr = 0;
                     }
-                }
-                Err(_) => {
-                    if ok {
-                        ok = false;
-                        errmsg = String::from("chunk worker panicked");
-                    }
+                    chunk_idx += 1;
+                    drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
                 }
             }
         }
         drop(side_tx);
+        while job_txs.len() > 0 {
+            let tx = job_txs.remove(0);
+            drop(tx);
+        }
         let side_join = side_h.join();
+        let mut worker_stats: Vec<Stats> = Vec::new();
+        while worker_handles.len() > 0 {
+            let h = worker_handles.remove(0);
+            match h.join() {
+                Ok(w) => worker_stats.push(w),
+                Err(_) => {
+                    if dispatch_err.is_none() {
+                        dispatch_err = Some(String::from("chunk worker panicked"));
+                    }
+                }
+            }
+        }
+        loop {
+            drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
+            if pending_gc.len() == 0 && next_gc >= chunk_idx {
+                break;
+            }
+            // wait briefly for remaining workers' results (they are already joined)
+            if next_gc + pending_gc.len() >= chunk_idx && pending_gc.len() == 0 {
+                break;
+            }
+            break;
+        }
         if fallback {
             let mut wst = new_stats_with_adapters(adapter_defs);
             wst.limits = clone_limits(limits);
@@ -3265,17 +3444,21 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
             parse_stream_file(&mut wst, f2, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
             return Ok(wst);
         }
-        if !ok {
-            return Err(errmsg);
-        }
-        if side_send_failed {
-            match side_join {
-                Ok(mut pair) => match pair.1 {
-                    Ok(()) => return Err(String::from("sidecar worker closed unexpectedly")),
-                    Err(e) => return Err(e),
-                },
-                Err(_) => return Err(String::from("sidecar worker panicked")),
+        if dispatch_err.is_some() {
+            match dispatch_err {
+                Some(e) => return Err(e),
+                None => {}
             }
+        }
+        if first_err.is_some() {
+            match first_err {
+                Some(e) => return Err(e),
+                None => {}
+            }
+        }
+        while worker_stats.len() > 0 {
+            let mut w = worker_stats.remove(0);
+            merge_chunk_into(&mut fin, &mut w);
         }
         match side_join {
             Ok(mut pair) => match pair.1 {
