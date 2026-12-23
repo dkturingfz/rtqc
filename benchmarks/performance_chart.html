@@ -28,12 +28,6 @@
   .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
   canvas { width: 100%; display: block; }
   .badge { margin-top: 14px; color: #475569; font-size: 12.5px; line-height: 1.7; }
-  .ratios { margin: 8px 0 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #475569; }
-  .ratio-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
-  .ratio-cat { color: #64748b; min-width: 74px; }
-  .ratio-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-  .ratio-item i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
-  .ratio-item b { color: #0f172a; font-weight: 650; }
 </style>
 </head>
 <body>
@@ -52,7 +46,6 @@
         <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0*</span>
       </div>
       <canvas id="chartMain" height="350"></canvas>
-      <div class="ratios" id="ratiosMain"></div>
     </div>
 
     <div class="card">
@@ -65,7 +58,6 @@
         <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0</span>
       </div>
       <canvas id="chartReads" height="330"></canvas>
-      <div class="ratios" id="ratiosReads"></div>
     </div>
 
     <div class="card">
@@ -78,14 +70,12 @@
         <span><i style="background:#10b981"></i>FastQC (Java) v0.13.0</span>
       </div>
       <canvas id="chart531" height="330"></canvas>
-      <div class="ratios" id="ratios531"></div>
     </div>
 
     <div class="card">
       <h2>zlib 解压专项：运行时间</h2>
       <div class="cap">28.4 MB zlib → 53.1 MB 输出 · 秒（越短越好）</div>
       <canvas id="chartZlib" height="170"></canvas>
-      <div class="ratios" id="ratiosZlib"></div>
     </div>
   </div>
 
@@ -141,7 +131,7 @@
   function drawTimeBars(canvasId, height, categories, series, opts) {
     const canvas = document.getElementById(canvasId);
     const { ctx, w, h } = setup(canvas, height);
-    const left = 58, top = 36, right = 16, bottom = 44;
+    const left = 58, top = 48, right = 16, bottom = 44;
     const plotW = w - left - right;
     const plotH = h - top - bottom;
     const max = opts.max;
@@ -155,7 +145,7 @@
       ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(left + plotW, y); ctx.stroke();
       text(ctx, String(Math.round(max * i / ticks)), left - 10, y, 11, '#64748b', 'right', 400);
     }
-    text(ctx, opts.yLabel || '秒', left - 42, top - 18, 11, '#64748b', 'left', 400);
+    text(ctx, opts.yLabel || '秒', left - 42, top - 24, 11, '#64748b', 'left', 400);
 
     const groups = [
       { key: 'rtqc', name: 'rtqc', color: palette.rtqc },
@@ -174,6 +164,7 @@
       text(ctx, cat, cx, top + plotH + 24, 12.5, '#334155', 'center', 600);
 
       const startX = cx - totalW / 2;
+      const baseV = series.rtqc[ci];
       groups.forEach((g, gi) => {
         const v = series[g.key][ci];
         const bh = Math.max(1, plotH * v / max);
@@ -197,7 +188,8 @@
           ctx.restore();
         }
 
-        text(ctx, (approx ? '~' : '') + opts.fmt(v), x + barW / 2, y - 13, 11.5, '#0f172a', 'center', 650);
+        text(ctx, (approx ? '~' : '') + opts.fmt(v), x + barW / 2, y - 24, 11.5, '#0f172a', 'center', 650);
+        text(ctx, (approx ? '~' : '') + (v / baseV).toFixed(2) + '×', x + barW / 2, y - 10, 10.5, '#64748b', 'center', 550);
       });
     });
 
@@ -273,34 +265,8 @@
       roundRect(ctx, left, cy - barH / 2, bw, barH, 5);
       ctx.fill();
       text(ctx, r.v.toFixed(3) + 's', left + bw + 10, cy, 11.5, '#0f172a', 'left', 650);
+      text(ctx, (r.v / 0.093).toFixed(2) + '×', left + bw + 58, cy, 10.5, '#64748b', 'left', 550);
     });
-  }
-
-  const toolMeta = [
-    { key: 'rtqc', name: 'rtqc', color: palette.rtqc },
-    { key: 'rust', name: 'FastQC-Rust', color: palette.rust },
-    { key: 'seq',  name: 'Sequali', color: palette.seq },
-    { key: 'java', name: 'FastQC (Java)', color: palette.java },
-  ];
-
-  function drawRatios(elId, categories, series) {
-    const el = document.getElementById(elId);
-    if (!el) return;
-    const base = series.rtqc;
-    let html = '';
-    categories.forEach((cat, ci) => {
-      html += '<div class="ratio-line"><span class="ratio-cat">' + cat + '</span>';
-      toolMeta.forEach(t => {
-        if (!series[t.key]) return;
-        const ratio = series[t.key][ci] / base[ci];
-        const approx = t.key === 'java' && elId === 'ratiosMain' ? '~' : '';
-        const star = t.key === 'java' && elId === 'ratiosMain' ? '*' : '';
-        html += '<span class="ratio-item"><i style="background:' + t.color + '"></i>' +
-                t.name + star + ' <b>' + approx + ratio.toFixed(2) + '×</b></span>';
-      });
-      html += '</div>';
-    });
-    el.innerHTML = html;
   }
 
   function render() {
@@ -308,31 +274,6 @@
     drawReads();
     draw531();
     drawZlib();
-    drawRatios('ratiosMain', ['单线程', '多线程并行'], {
-      rtqc: [228.7, 214.4],
-      rust: [269.62, 223.93],
-      seq:  [349.8, 244.36],
-      java: [1553.9, 930.8],
-    });
-    drawRatios('ratiosReads', ['短读（100bp）', '长读（25kb）'], {
-      rtqc: [1.802, 2.172],
-      rust: [3.044, 2.495],
-      seq:  [2.859, 3.430],
-      java: [15.1, 19.1],
-    });
-    drawRatios('ratios531', ['单线程', '多线程并行'], {
-      rtqc: [1.070, 0.443],
-      rust: [2.034, 0.708],
-      seq:  [11.932, 1.420],
-      java: [16.140, 6.136],
-    });
-    const zr = document.getElementById('ratiosZlib');
-    if (zr) {
-      zr.innerHTML = '<div class="ratio-line"><span class="ratio-cat">相对 Rattle zlib</span>' +
-        '<span class="ratio-item"><i style="background:' + palette.rtqc + '"></i>Rattle zlib <b>1.00×</b></span>' +
-        '<span class="ratio-item"><i style="background:' + palette.rust + '"></i>zlib-rs 0.6.6 <b>' +
-        (0.108 / 0.093).toFixed(2) + '×</b></span></div>';
-    }
   }
   window.addEventListener('resize', render);
   render();
