@@ -14,10 +14,17 @@ from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.crate.given use core-count-given
-from Rattle.rtqc.specs use count
+from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given
+from Rattle.rtqc.specs use count, sum
 
 abbrev pub core-count {𝓁} : core-count-given {𝓁, _}
 core-count = record {
   loop-x = λ now. now.n + count now.b now.x-iterator ≡ count now.b now.xs.now;
+}
+
+abbrev pub core-sum_u64 {𝓁} : core-sum_u64-given {𝓁, _}
+core-sum_u64 = record {
+  loop-i = λ now. now.i ≤ length now.xs.now
+    × (now.total ≡ sum (take now.i now.xs.now))
+    × (now.total + (length now.xs.now - now.i) * 18446744073709551615 < 2 ^ 128);
 }

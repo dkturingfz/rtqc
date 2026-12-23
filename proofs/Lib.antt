@@ -7,10 +7,12 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 
 from RattleGenerated.Prelude use ThisTarget
-from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal
+from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal, core-sum_u64-loop-i-preserved-goal, core-sum_u64-returns-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.specs use count
+from Rattle.rtqc.specs use count, sum
+from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or
+from std.Path use sym, ap, ◌∙◌
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 -- 计数不超过长度：proof by induction on the list
@@ -29,3 +31,30 @@ core-gc_count-overflow_add-result known =
   omega only (known.count_g.ensures.value, known.count_c.ensures.value,
               count_le_length 71 known.args.xs.now, count_le_length 67 known.args.xs.now,
               known.ranges.xs-length, known.wide_words.address_space)
+
+-- sum 对 ++ 可加
+pub sum_append : (xs ys : List ℕ) → sum (xs ++ ys) ≡ sum xs + sum ys
+unfolding sum
+sum_append [] ys = omega only
+sum_append (x ∷ xs) ys = omega only (sum_append xs ys)
+
+pub core-sum_u64-returns {𝓁} : core-sum_u64-returns-goal {𝓁}
+core-sum_u64-returns known =
+  let (le_inv, sum_inv, bound_inv) = known.loop-i.invariant in
+  let hidx : known.loop-i.i ≡ length known.args.xs.now = omega only (le_inv, known.loop-i-test.is, known.len.ensures.value) in
+  let htake : take known.loop-i.i known.args.xs.now ≡ known.args.xs.now = rw hidx (take-length known.args.xs.now) in
+  grind only (sum_inv, htake)
+
+pub core-sum_u64-loop-i-preserved {𝓁} : core-sum_u64-loop-i-preserved-goal {𝓁}
+core-sum_u64-loop-i-preserved known =
+  let (le_inv, sum_inv, bound_inv) = known.loop-i.invariant in
+  let hlt : known.loop-i.i < length known.args.xs.now = omega only (known.loop-i-test.is, known.len.ensures.value) in
+  let v_eq : get_or known.args.xs.now known.loop-i.i 0 ≡ known.element-xs.value =
+    cc only (known.element-xs.is, get_elem?-eq-get_or known.args.xs.now 0 hlt) in
+  let tk : take (suc known.loop-i.i) known.args.xs.now ≡ take known.loop-i.i known.args.xs.now ++ [ known.element-xs.value ] =
+    rw (← v_eq) (take-suc known.args.xs.now known.loop-i.i 0 hlt) in
+  (
+    omega only (le_inv, known.loop-i-test.is, known.len.ensures.value, known.i.is),
+    grind only (known.total.is, known.i.is, sum_inv, tk, sum_append (take known.loop-i.i known.args.xs.now) [ known.element-xs.value ]),
+    omega only (bound_inv, known.total.is, known.i.is, known.ranges-xs.value, known.loop-i-test.is, known.len.ensures.value)
+  )

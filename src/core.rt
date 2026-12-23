@@ -88,3 +88,16 @@ pub fn gc_count(xs: &[u8]) -> usize
 {
     count_g(xs) + count_c(xs)
 }
+
+/// u64 切片求和（u128 累加：长度<2^63、项<2^64 → 和<2^127，不溢出）
+pub fn sum_u64(xs: &[u64]) -> u128
+    ensures { result ≡ specs.sum xs.now }
+{
+    let mut total: u128 = 0;
+    let mut i: usize = 0;
+    while i < xs.len() {
+        total += xs[i] as u128;
+        i += 1;
+    }
+    total
+}

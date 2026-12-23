@@ -376,11 +376,8 @@ fn parse(data: &[u8]) -> Result<Stats, String> {
 // ───────────────────────── 各模块计算与渲染 ─────────────────────────
 
 fn hist_total(h: &Vec<u64>) -> u64 {
-    let mut t: u64 = 0;
-    for i in 0..QUAL_MAX {
-        t += h[i];
-    }
-    t
+    // verified core::sum_u64 (u128 sum cast to u64: histogram counts fit)
+    core::sum_u64(h.as_slice()) as u64
 }
 
 fn pos_mean(h: &Vec<u64>, offset: usize) -> f64 {
@@ -490,10 +487,7 @@ fn add_module(p: &mut Parts, name: &str, status: u8, filename: &str, body: &str)
 }
 
 fn median_length(len_counts: &Vec<u64>) -> u64 {
-    let mut total: u64 = 0;
-    for i in 0..len_counts.len() {
-        total += len_counts[i];
-    }
+    let total: u64 = core::sum_u64(len_counts.as_slice()) as u64;
     if total == 0 {
         return 0;
     }

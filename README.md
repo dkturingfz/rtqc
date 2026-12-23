@@ -13,7 +13,7 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | **M1** | **算法规约：12 模块算法、阈值、输出格式、边界语义的源码级核对** | ✅ 完成 |
-| M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | ✅ 功能完成：黄金 7/7 逐字节一致（**Java FastQC v0.13.0 基线**）；stdin(`stdin:NAME`)、`--nogroup`/`--outdir`/`--phred64`、错误路径对齐 ✓；已验证并接入 10 个纯函数（`core.rt`：count、upper_byte、gc_percent、count_a/c/g/t/n、seq_len、gc_count）；其余统计函数（分位/均值/分组/中位数等）待迁移 |
+| M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | ✅ 功能完成：黄金 7/7 逐字节一致（**Java FastQC v0.13.0 基线**）；stdin(`stdin:NAME`)、`--nogroup`/`--outdir`/`--phred64`、错误路径对齐 ✓；已验证并接入 11 个纯函数（`core.rt`：count、upper_byte、gc_percent、count_a/c/g/t/n、seq_len、gc_count、sum_u64）；其余统计函数（分位/均值/分组/中位数等）待迁移 |
 | M3–M6 | 二期模块、哈希模块、gzip、多文件与性能（目标：超过 FastQC-Rust v1.1） | 规划中 |
 
 ### 本地运行 / 测试

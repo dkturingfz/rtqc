@@ -99,3 +99,8 @@ qual-mean offset xs = cond (eqb (length xs) zero) zero ((qual-sum offset xs) / l
 abbrev pub count-len : (n : ℕ) → List (List ℕ) → ℕ
 count-len n [] = 0
 count-len n (s ∷ ss) = cond (eqb (length s) n) (suc (count-len n ss)) (count-len n ss)
+
+-- 列表元素之和
+abbrev pub sum : List ℕ → ℕ
+sum [] = 0
+sum (x ∷ xs) = x + sum xs
