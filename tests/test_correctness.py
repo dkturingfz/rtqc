@@ -163,6 +163,11 @@ def main():
                 bf.write(rec)
                 size += len(rec)
                 idx += 1
+                if idx % 100 == 0:
+                    bf.write("\n")  # blank line between records
+                    size += 1
+            bf.write("\n\n")  # trailing blank lines
+            size += 2
         hd = os.path.join(root, "huge_out"); os.mkdir(hd)
         ho1 = os.path.join(hd, "h1"); os.mkdir(ho1)
         ho4 = os.path.join(hd, "h4"); os.mkdir(ho4)
@@ -171,7 +176,7 @@ def main():
         same_huge = (rh1.returncode == 0 and rh4.returncode == 0 and
                      open(os.path.join(ho1, "huge_fastqc", "fastqc_data.txt"), "rb").read() ==
                      open(os.path.join(ho4, "huge_fastqc", "fastqc_data.txt"), "rb").read())
-        ok &= check(">50MB variable-length -t4 equals -t1", same_huge)
+        ok &= check(">50MB variable-length + blank lines -t4 equals -t1", same_huge)
         # corrupt a midline in the second 16MB chunk; line number must match serial
         with open(big, "r+b") as bf:
             bf.seek(20_000_000)
@@ -180,6 +185,10 @@ def main():
             bad_pos = 20_000_000 + rel + 1
             bf.seek(bad_pos)
             bf.write(b"X")
+        with open(big, "rb") as bf:
+            bf.seek(bad_pos - 2_000_000)
+            before = bf.read(2_000_000)
+        has_blank_before = b"\n\n" in before
         bad = os.path.join(hd, "bad.fastq")
         shutil.copy(big, bad)
         be1 = os.path.join(hd, "be1"); os.mkdir(be1)
@@ -194,30 +203,23 @@ def main():
             return ""
         same_err_line = (re1.returncode != 0 and re4.returncode != 0 and
                          last_line(re1) == last_line(re4))
-        ok &= check("multi-chunk error line number matches -t1", same_err_line,
-                    last_line(re4)[-40:])
+        ok &= check("multi-chunk error line number after blank lines matches -t1",
+                    same_err_line and has_blank_before, last_line(re4)[-40:])
 
-        # 6d. blank lines between records / trailing blank lines do not force serial fallback
-        b1 = os.path.join(root, "blanks"); os.mkdir(b1)
-        bf = os.path.join(b1, "blanks.fastq")
-        lines = raw.decode().splitlines()
-        bl = []
-        for rep in range(8):
-            for i in range(0, len(lines), 4):
-                bl.extend(lines[i:i + 4])
-                if (i // 4) % 50 == 0:
-                    bl.append("")
-            bl.append("")
-        bl.append("")
-        open(bf, "w").write("\n".join(bl) + "\n")
-        bo1 = os.path.join(b1, "b1"); os.mkdir(bo1)
-        bo4 = os.path.join(b1, "b4"); os.mkdir(bo4)
-        rb1 = run(["-t", "1", "--outdir", bo1, bf], timeout=60)
-        rb4 = run(["-t", "4", "--outdir", bo4, bf], timeout=60)
-        same_blanks = (rb1.returncode == 0 and rb4.returncode == 0 and
-                       open(os.path.join(bo1, "blanks_fastqc", "fastqc_data.txt"), "rb").read() ==
-                       open(os.path.join(bo4, "blanks_fastqc", "fastqc_data.txt"), "rb").read())
-        ok &= check("blank lines between records -t4 equals -t1", same_blanks)
+        # 6e. process substitution / pipe input with -t4 must not reopen and lose magic bytes
+        pp = os.path.join(root, "pipe_out"); os.mkdir(pp)
+        cmd = "cd %s && %s -t 4 --outdir %s <(cat %s)" % (
+            tempfile.gettempdir(), BIN, pp, smoke)
+        rp = subprocess.run(["bash", "-c", cmd], capture_output=True, timeout=20)
+        pipe_ok = rp.returncode == 0
+        if pipe_ok:
+            found = []
+            for root2, dirs, fs in os.walk(pp):
+                if "fastqc_data.txt" in fs:
+                    found.append(os.path.join(root2, "fastqc_data.txt"))
+            pipe_ok = len(found) == 1 and "Total Sequences\t1000" in open(found[0]).read()
+        ok &= check("process substitution -t4 input works", pipe_ok,
+                    "rc=%d" % rp.returncode)
 
         # 6. lowercase input produces identical output to uppercase
         du = os.path.join(root, "iu"); os.mkdir(du)

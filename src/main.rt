@@ -3190,12 +3190,19 @@ fn merge_sidecar_into(fin: &mut Stats, side: &mut Stats) {
     fin.kmer_lookup = std::mem::take(&mut side.kmer_lookup);
 }
 
+fn is_regular_file(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(md) => md.is_file(),
+        Err(_) => false,
+    }
+}
+
 fn is_long_read_file(path: &str) -> bool {
     let mut f = match fs::File::open(path) {
         Ok(x) => x,
         Err(_) => return false,
     };
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut n = 0usize;
     while n < buf.len() {
         match f.read(&mut buf[n..]) {
@@ -3209,31 +3216,37 @@ fn is_long_read_file(path: &str) -> bool {
     }
     let slice = buf.as_slice();
     let mut pos = 0usize;
-    // skip leading blank lines to the header line
-    loop {
-        if pos >= n {
-            return false;
-        }
+    let mut record_line = 0u8;
+    let mut seq_total: u64 = 0;
+    let mut seq_count: u64 = 0;
+    while pos < n {
         let j = find_newline(slice, pos);
         if j >= n {
-            return false;
-        }
-        let empty = j == pos || (j == pos + 1 && slice[pos] == b'\r');
-        pos = j + 1;
-        if !empty {
             break;
         }
+        let line_start = pos;
+        let mut end = j;
+        if end > line_start && slice[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let empty = end == line_start;
+        pos = j + 1;
+        if empty && record_line == 0 {
+            continue;
+        }
+        if record_line == 1 {
+            seq_total += (end - line_start) as u64;
+            seq_count += 1;
+        }
+        record_line += 1;
+        if record_line == 4 {
+            record_line = 0;
+        }
     }
-    // sequence line is the next line; if > 512 bp treat as long read file
-    let j = find_newline(slice, pos);
-    if j >= n {
-        return n - pos > 512;
+    if seq_count == 0 {
+        return false;
     }
-    let mut end = j;
-    if end > pos && slice[end - 1] == b'\r' {
-        end -= 1;
-    }
-    end - pos > 512
+    seq_total > 512u64 * seq_count
 }
 
 fn drain_gc_results(
@@ -3635,7 +3648,7 @@ fn parse_stream_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, group
     for _ in 0..6 {
         let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
     }
-    let reader = std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || -> Result<(), String> {
         let mut f = file;
         loop {
             let mut buf = match free_rx.recv() {
@@ -3649,13 +3662,22 @@ fn parse_stream_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, group
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(_) => return Err(String::from("I/O error reading input file")),
             }
         }
+        Ok(())
     });
     let res = parse_stream_rx(st, rx, free_tx, prefix, groups, kmers_on, dup_len, casava_filter);
-    let _ = reader.join();
-    res
+    let joined = reader.join();
+    let rerr: Option<String> = match joined {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(_) => Some(String::from("input reader thread panicked")),
+    };
+    match rerr {
+        Some(e) => Err(e),
+        None => res,
+    }
 }
 
 /// Streaming gzip path: a decoder thread emits decompressed chunks to the same
@@ -4870,7 +4892,7 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
             }
             let magic_gz = n_magic == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
             let is_gz = ends_with_gz(path) || ends_with_gz(pdisplay.as_str()) || magic_gz;
-            if !is_gz && opts.single_stats_parallel && files.len() == 1 && !is_stdin {
+            if !is_gz && opts.single_stats_parallel && files.len() == 1 && !is_stdin && is_regular_file(path) {
                 match run_chunk_parallel_stats(path, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.min_length as u64, opts.max_length as u64, opts.threads) {
                     Ok(merged) => {
                         st = merged;
