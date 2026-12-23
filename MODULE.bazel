@@ -1,4 +1,4 @@
-# rtqc — FastQC-compatible sequencing QC tool written in Rattle (verified end-to-end).
+# rtqc — FastQC-compatible sequencing QC tool written in Rattle (with formally verified core statistics functions).
 #
 # Standalone Bazel module: Rattle is taken from a local checkout (`~/rattle/rattle-main/rattle`).
 # Mirror of rattle/tests/outside: our labels are `@rattle//...`, deps like `@rattle//library/std`.

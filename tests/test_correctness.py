@@ -49,6 +49,12 @@ def main():
         ok &= check("50MB malformed fastq exits quickly", r.returncode != 0 and dt < 5.0,
                     "rc=%d %.2fs" % (r.returncode, dt))
 
+        # 2b. --version reports current release version
+        rv = run(["--version"])
+        ok &= check("--version reports 0.1.6",
+                    rv.returncode == 0 and rv.stdout.decode().strip() == "rtqc 0.1.6 (FastQC v0.13.0 compatible)",
+                    rv.stdout.decode().strip())
+
         # 3. unknown option / missing values / missing limits file are errors
         r = run(["--definitely-unknown", smoke], cwd=root)
         ok &= check("unknown option rejected", r.returncode != 0, "rc=%d" % r.returncode)
