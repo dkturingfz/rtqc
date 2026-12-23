@@ -1,0 +1,7 @@
+[package]
+name = "zlibrs_decompress"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zlib-rs = { version = "0.6.6", default-features = false, features = ["std", "rust-allocator"] }
