@@ -7,12 +7,14 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 
 from RattleGenerated.Prelude use ThisTarget
-from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal, core-sum_u64-loop-i-preserved-goal, core-sum_u64-returns-goal
+from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal, core-sum_u64-loop-i-preserved-goal, core-sum_u64-returns-goal,
+    core-median_length-loop-i-preserved-goal, core-median_length-returns-then-running-rank50-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rtqc.specs use count, sum
-from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or
+from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or, drop-eq-get_or-cons
 from std.Path use sym, ap, ◌∙◌
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb-eq-false_iff
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 -- 计数不超过长度：proof by induction on the list
@@ -58,3 +60,43 @@ core-sum_u64-loop-i-preserved known =
     grind only (known.total.is, known.i.is, sum_inv, tk, sum_append (take known.loop-i.i known.args.xs.now) [ known.element-xs.value ]),
     omega only (bound_inv, known.total.is, known.i.is, known.ranges-xs.value, known.loop-i-test.is, known.len.ensures.value)
   )
+
+-- 前缀和步进：sum (take (suc j) xs) = sum (take j xs) + xs[j]（以 get_or 表示第 j 项）
+pub sum_take_suc : (xs : List ℕ) (j : ℕ) → j < length xs → sum (take (suc j) xs) ≡ sum (take j xs) + get_or xs j 0
+sum_take_suc xs j h = grind only (take-suc xs j 0 h, sum_append (take j xs) [ get_or xs j 0 ])
+
+pub core-median_length-loop-i-preserved {𝓁} : core-median_length-loop-i-preserved-goal {𝓁}
+core-median_length-loop-i-preserved known =
+  let (le_inv, run_sum, bound_inv, scan_inv) = known.loop-i.invariant in
+  let hlt : known.loop-i.i < length known.args.len_counts.now = omega only (known.loop-i-test.is, known.len.ensures.value) in
+  let v_eq : get_or known.args.len_counts.now known.loop-i.i 0 ≡ known.element-len_counts.value =
+    cc only (known.element-len_counts.is, get_elem?-eq-get_or known.args.len_counts.now 0 hlt) in
+  let hsum = sum_take_suc known.args.len_counts.now known.loop-i.i hlt in
+  let hdrop = drop-eq-get_or-cons known.args.len_counts.now known.loop-i.i 0 hlt in
+  let hsmall : known.running.result ≤ sum known.args.len_counts.now / 2 =
+    omega only (known.if-running-rank50.is, known.rank50.is, known.sum_u64-total.ensures.value) in
+  let ltb_false : ltb (sum known.args.len_counts.now / 2) known.running.result ≡ false =
+    (ltb-eq-false_iff (sum known.args.len_counts.now / 2) known.running.result).1 hsmall in
+  (
+    omega only (le_inv, known.loop-i-test.is, known.len.ensures.value, known.i.is),
+    grind only (run_sum, known.running.is, known.i.is, hsum, v_eq),
+    omega only (bound_inv, known.running.is, known.i.is, known.ranges-len_counts.value, known.loop-i-test.is, known.len.ensures.value),
+    grind only (scan_inv, hdrop, v_eq, known.running.is, known.i.is, ltb_false)
+  )
+
+pub core-median_length-returns-then-running-rank50 {𝓁} : core-median_length-returns-then-running-rank50-goal {𝓁}
+core-median_length-returns-then-running-rank50 known =
+  let (le_inv, run_sum, bound_inv, scan_inv) = known.loop-i.invariant in
+  let hlt : known.loop-i.i < length known.args.len_counts.now = omega only (known.loop-i-test.is, known.len.ensures.value) in
+  let v_eq : get_or known.args.len_counts.now known.loop-i.i 0 ≡ known.element-len_counts.value =
+    cc only (known.element-len_counts.is, get_elem?-eq-get_or known.args.len_counts.now 0 hlt) in
+  let hdrop = drop-eq-get_or-cons known.args.len_counts.now known.loop-i.i 0 hlt in
+  let hgt : sum known.args.len_counts.now / 2 < known.running.result =
+    omega only (known.if-running-rank50.is, known.rank50.is, known.sum_u64-total.ensures.value) in
+  let ltb_true : ltb (sum known.args.len_counts.now / 2) known.running.result ≡ true =
+    (ltb-eq-true_iff (sum known.args.len_counts.now / 2) known.running.result).1 hgt in
+  let hneq : sum known.args.len_counts.now ≢ 0 =
+    λ e. known.if-total-eq0.is (grind only (e, known.sum_u64-total.ensures.value)) in
+  let eqb_false : eqb (sum known.args.len_counts.now) 0 ≡ false =
+    (eqb-eq-false_iff (sum known.args.len_counts.now) 0).1 hneq in
+  grind only (scan_inv, hdrop, v_eq, known.running.is, ltb_true, eqb_false)

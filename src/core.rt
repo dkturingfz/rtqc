@@ -101,3 +101,24 @@ pub fn sum_u64(xs: &[u64]) -> u128
     }
     total
 }
+
+/// 长度分布的中位数（BasicStat.medianLength 的语义）
+pub fn median_length(len_counts: &[u64]) -> u64
+    ensures { result ≡ specs.median-length len_counts.now }
+{
+    let total = sum_u64(len_counts);
+    if total == 0 {
+        return 0;
+    }
+    let rank50: u128 = total / 2;
+    let mut running: u128 = 0;
+    let mut i: usize = 0;
+    while i < len_counts.len() {
+        running = running + (len_counts[i] as u128);
+        if running > rank50 {
+            return i as u64;
+        }
+        i += 1;
+    }
+    0
+}

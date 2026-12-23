@@ -487,19 +487,8 @@ fn add_module(p: &mut Parts, name: &str, status: u8, filename: &str, body: &str)
 }
 
 fn median_length(len_counts: &Vec<u64>) -> u64 {
-    let total: u64 = core::sum_u64(len_counts.as_slice()) as u64;
-    if total == 0 {
-        return 0;
-    }
-    let rank50 = total / 2;
-    let mut running: u64 = 0;
-    for i in 0..len_counts.len() {
-        if running + len_counts[i] > rank50 {
-            return i as u64;
-        }
-        running += len_counts[i];
-    }
-    0
+    // verified core::median_length (specs.median-length)
+    core::median_length(len_counts.as_slice())
 }
 
 fn module_basic_stats(st: &Stats, filename: &str, encoding: &str, p: &mut Parts) {

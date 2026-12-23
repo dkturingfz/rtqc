@@ -14,8 +14,8 @@ from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given
-from Rattle.rtqc.specs use count, sum
+from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given
+from Rattle.rtqc.specs use count, sum, scan-first
 
 abbrev pub core-count {𝓁} : core-count-given {𝓁, _}
 core-count = record {
@@ -27,4 +27,14 @@ core-sum_u64 = record {
   loop-i = λ now. now.i ≤ length now.xs.now
     × (now.total ≡ sum (take now.i now.xs.now))
     × (now.total + (length now.xs.now - now.i) * 18446744073709551615 < 2 ^ 128);
+}
+
+abbrev pub core-median_length {𝓁} : core-median_length-given {𝓁, _}
+core-median_length = record {
+  loop-i = λ now.
+    (now.i ≤ length now.len_counts.now)
+    × (now.running ≡ sum (take now.i now.len_counts.now))
+    × (now.running + (length now.len_counts.now - now.i) * 18446744073709551615 < 2 ^ 128)
+    × (scan-first zero zero (sum now.len_counts.now / 2) now.len_counts.now
+        ≡ scan-first now.i now.running (sum now.len_counts.now / 2) (drop now.i now.len_counts.now));
 }

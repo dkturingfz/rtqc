@@ -14,10 +14,11 @@
 --      纯函数规约草稿定稿以对应模块文档为准。
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from std.Bool use cond, ◌&&◌
 from std.List use List, [], ◌∷◌
 from native.List use length
+from std.Option use Option, none, some
 
 -- ───────────────────────── 碱基字符常数 ─────────────────────────
 abbrev pub A : ℕ
@@ -104,3 +105,16 @@ count-len n (s ∷ ss) = cond (eqb (length s) n) (suc (count-len n ss)) (count-l
 abbrev pub sum : List ℕ → ℕ
 sum [] = 0
 sum (x ∷ xs) = x + sum xs
+
+-- ───────────────────────── 08 / 01：长度分布与中位数 ─────────────────────────
+
+-- 从下标 i 起向后扫描；running 为前 i 项之和；返回第一个使 running + x > thr 的下标
+abbrev pub scan-first : (i running thr : ℕ) → List ℕ → Option ℕ
+scan-first i running thr [] = none
+scan-first i running thr (x ∷ xs) = cond (ltb thr (running + x)) (some i) (scan-first (suc i) (running + x) thr xs)
+
+-- 中位长度：total=0 → 0；否则 scan-first 找第一个前缀和 > total/2 的下标；没有 → 0
+abbrev pub median-length : List ℕ → ℕ
+median-length xs =
+  cond (eqb (sum xs) zero) zero
+       (elim (scan-first zero zero (sum xs / 2) xs) [ some i ↦ i | none ↦ 0 ])
