@@ -381,30 +381,20 @@ fn hist_total(h: &Vec<u64>) -> u64 {
 }
 
 fn pos_mean(h: &Vec<u64>, offset: usize) -> f64 {
-    let mut total: i64 = 0;
-    let mut cnt: u64 = 0;
-    for i in offset..QUAL_MAX {
-        let k = h[i];
-        if k > 0 {
-            total += (k as i64) * ((i - offset) as i64);
-            cnt += k;
-        }
-    }
-    (total as f64) / (cnt as f64)
+    // verified core::pos_mean_parts (weighted sum + count); final double division as in Java
+    let (wsum, cnt) = core::pos_mean_parts(h.as_slice(), offset);
+    (wsum as f64) / (cnt as f64)
 }
 
 /// QualityCount.getPercentile：total = count*p/100（截断），首个累计 >= total 的字符。
 fn pos_percentile(h: &Vec<u64>, offset: usize, p: usize) -> f64 {
-    let mut total: u64 = hist_total(h) * (p as u64);
-    total /= 100;
-    let mut count: u64 = 0;
-    for i in offset..QUAL_MAX {
-        count += h[i];
-        if count >= total {
-            return (i - offset) as f64;
-        }
+    // verified core::sum_u64 + core::pos_percentile scan; threshold floor(s*p/100) via u128 split
+    let s = core::sum_u64(h.as_slice());
+    let total: u128 = (s / 100) * (p as u128) + ((s % 100) * (p as u128)) / 100;
+    match core::pos_percentile(h.as_slice(), offset, total) {
+        Some(j) => j as f64,
+        None => -1.0,
     }
-    -1.0
 }
 
 /// 组内分位数：只统计 totalCount>100 的位置，非加权平均；无 → NaN。

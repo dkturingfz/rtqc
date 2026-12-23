@@ -14,8 +14,8 @@ from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given
-from Rattle.rtqc.specs use count, sum, scan-first
+from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given, core-pos_percentile-given
+from Rattle.rtqc.specs use count, sum, scan-first, scan-threshold
 
 abbrev pub core-count {𝓁} : core-count-given {𝓁, _}
 core-count = record {
@@ -37,4 +37,14 @@ core-median_length = record {
     × (now.running + (length now.len_counts.now - now.i) * 18446744073709551615 < 2 ^ 128)
     × (scan-first zero zero (sum now.len_counts.now / 2) now.len_counts.now
         ≡ scan-first now.i now.running (sum now.len_counts.now / 2) (drop now.i now.len_counts.now));
+}
+
+abbrev pub core-pos_percentile {𝓁} : core-pos_percentile-given {𝓁, _}
+core-pos_percentile = record {
+  loop-j = λ now.
+    (now.j + now.offset ≤ length now.h.now)
+    × (now.count ≡ sum (take now.j (drop now.offset now.h.now)))
+    × (now.count + (length now.h.now - now.offset - now.j) * 18446744073709551615 < 2 ^ 128)
+    × (scan-threshold zero zero now.total (drop now.offset now.h.now)
+        ≡ scan-threshold now.j now.count now.total (drop now.j (drop now.offset now.h.now)));
 }

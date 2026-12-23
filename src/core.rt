@@ -122,3 +122,67 @@ pub fn median_length(len_counts: &[u64]) -> u64
     }
     0
 }
+
+/// Per base quality 的单位置百分位扫描：从 offset 起累计，第一个使累计 ≥ total 的
+/// 下标（自 offset 数起）；offset 越界 → None。total 由调用方按 floor(sum*p/100) 计算。
+pub fn pos_percentile(h: &[u64], offset: usize, total: u128) -> Option<usize>
+    ensures { result ≡ specs.pos-percentile total offset h.now }
+{
+    if offset > h.len() {
+        return None;
+    }
+    let n = h.len();
+    let mut count: u128 = 0;
+    let mut j: usize = 0;
+    while j < n - offset {
+        count = count + (h[offset + j] as u128);
+        if count >= total {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn wsum_go(h: &[u64], i: usize, offset: usize) -> u128
+    requires { i + length h.now < 18446744073709551616 }
+    ensures { result ≡ specs.wsum-go i offset h.now }
+    ensures bound { result ≤ specs.wsum-bound i }
+{
+    match h {
+        [] => 0,
+        [x, rest @ ..] => {
+            if i >= offset && i < 150 {
+                (*x as u128) * ((i - offset) as u128) + wsum_go(rest, i + 1, offset)
+            } else {
+                wsum_go(rest, i + 1, offset)
+            }
+        }
+    }
+}
+
+fn acount_go(h: &[u64], i: usize, offset: usize) -> u128
+    requires { i + length h.now < 18446744073709551616 }
+    ensures { result ≡ specs.acount-go i offset h.now }
+    ensures bound { result ≤ specs.acount-bound i }
+{
+    match h {
+        [] => 0,
+        [x, rest @ ..] => {
+            if i >= offset && i < 150 {
+                (*x as u128) + acount_go(rest, i + 1, offset)
+            } else {
+                acount_go(rest, i + 1, offset)
+            }
+        }
+    }
+}
+
+/// Per base quality 位置均值：返回 (加权和 Σ h[i]*(i−offset), 计数 Σ h[i])，i∈[offset,150)。
+/// 调用方做 (加权和 as f64)/(计数 as f64)。
+pub fn pos_mean_parts(h: &[u64], offset: usize) -> (u128, u128)
+    ensures { result.0 ≡ specs.wsum-go 0 offset h.now }
+    ensures { result.1 ≡ specs.acount-go 0 offset h.now }
+{
+    (wsum_go(h, 0, offset), acount_go(h, 0, offset))
+}

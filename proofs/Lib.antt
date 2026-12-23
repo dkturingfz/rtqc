@@ -8,13 +8,14 @@ from RattleGenerated.Prelude use
 
 from RattleGenerated.Prelude use ThisTarget
 from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal, core-sum_u64-loop-i-preserved-goal, core-sum_u64-returns-goal,
-    core-median_length-loop-i-preserved-goal, core-median_length-returns-then-running-rank50-goal
+    core-median_length-loop-i-preserved-goal, core-median_length-returns-then-running-rank50-goal,
+    core-pos_percentile-returns-then-count-total-goal, core-pos_percentile-loop-j-preserved-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rtqc.specs use count, sum
-from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or, drop-eq-get_or-cons
+from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or, drop-eq-get_or-cons, get_or-drop, length-drop, drop-drop
 from std.Path use sym, ap, ◌∙◌
-from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb-eq-false_iff
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 -- 计数不超过长度：proof by induction on the list
@@ -100,3 +101,44 @@ core-median_length-returns-then-running-rank50 known =
   let eqb_false : eqb (sum known.args.len_counts.now) 0 ≡ false =
     (eqb-eq-false_iff (sum known.args.len_counts.now) 0).1 hneq in
   grind only (scan_inv, hdrop, v_eq, known.running.is, ltb_true, eqb_false)
+
+pub core-pos_percentile-loop-j-preserved {𝓁} : core-pos_percentile-loop-j-preserved-goal {𝓁}
+core-pos_percentile-loop-j-preserved known =
+  let (le_inv, sum_inv, bound_inv, scan_inv) = known.loop-j.invariant in
+  let hlt : known.loop-j.j < length (drop known.args.offset known.args.h.now) =
+    omega only (known.loop-j-test.is, known.len-n.ensures.value, length-drop known.args.offset known.args.h.now) in
+  let hlt_h : known.args.offset + known.loop-j.j < length known.args.h.now =
+    omega only (known.loop-j-test.is, known.len-n.ensures.value) in
+  let v_eq : get_or (drop known.args.offset known.args.h.now) known.loop-j.j 0 ≡ known.element-h.value =
+    cc only (known.element-h.is,
+             get_elem?-eq-get_or known.args.h.now 0 hlt_h,
+             get_or-drop known.args.offset known.args.h.now known.loop-j.j 0) in
+  let hsum = sum_take_suc (drop known.args.offset known.args.h.now) known.loop-j.j hlt in
+  let hdrop = drop-eq-get_or-cons (drop known.args.offset known.args.h.now) known.loop-j.j 0 hlt in
+  let leb_false : leb known.args.total known.count.result ≡ false =
+    (leb-eq-false_iff known.args.total known.count.result).1 known.if-count-total.is in
+  (
+    omega only (le_inv, known.loop-j-test.is, known.len-n.ensures.value, known.j.is),
+    grind only (sum_inv, known.count.is, known.j.is, hsum, v_eq),
+    omega only (bound_inv, known.count.is, known.j.is, known.ranges-h.value, known.loop-j-test.is, known.len-n.ensures.value),
+    grind only (scan_inv, hdrop, v_eq, known.count.is, known.j.is, leb_false)
+  )
+
+pub core-pos_percentile-returns-then-count-total {𝓁} : core-pos_percentile-returns-then-count-total-goal {𝓁}
+core-pos_percentile-returns-then-count-total known =
+  let (le_inv, sum_inv, bound_inv, scan_inv) = known.loop-j.invariant in
+  let hlt : known.loop-j.j < length (drop known.args.offset known.args.h.now) =
+    omega only (known.loop-j-test.is, known.len-n.ensures.value, length-drop known.args.offset known.args.h.now) in
+  let hlt_h : known.args.offset + known.loop-j.j < length known.args.h.now =
+    omega only (known.loop-j-test.is, known.len-n.ensures.value) in
+  let v_eq : get_or (drop known.args.offset known.args.h.now) known.loop-j.j 0 ≡ known.element-h.value =
+    cc only (known.element-h.is,
+             get_elem?-eq-get_or known.args.h.now 0 hlt_h,
+             get_or-drop known.args.offset known.args.h.now known.loop-j.j 0) in
+  let hdrop = drop-eq-get_or-cons (drop known.args.offset known.args.h.now) known.loop-j.j 0 hlt in
+  let hleb_off : leb known.args.offset (length known.args.h.now) ≡ true =
+    (leb-eq-true_iff known.args.offset (length known.args.h.now)).1
+      (omega only (known.if-offset-len.is, known.len.ensures.value)) in
+  let hleb_tot : leb known.args.total known.count.result ≡ true =
+    (leb-eq-true_iff known.args.total known.count.result).1 known.if-count-total.is in
+  grind only (scan_inv, hdrop, v_eq, known.count.is, hleb_off, hleb_tot)

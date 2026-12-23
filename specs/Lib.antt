@@ -13,11 +13,11 @@
 --      double 语义（mean 等输出为 Java double，见 02/04/06 文档）——先用整数骨架，
 --      纯函数规约草稿定稿以对应模块文档为准。
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use cond, ◌&&◌
 from std.List use List, [], ◌∷◌
-from native.List use length
+from native.List use length, drop
 from std.Option use Option, none, some
 
 -- ───────────────────────── 碱基字符常数 ─────────────────────────
@@ -118,3 +118,36 @@ abbrev pub median-length : List ℕ → ℕ
 median-length xs =
   cond (eqb (sum xs) zero) zero
        (elim (scan-first zero zero (sum xs / 2) xs) [ some i ↦ i | none ↦ 0 ])
+
+-- ───────────────────────── 02 质量分位数 ─────────────────────────
+
+-- 从 i 起累计；第一个使累计 ≥ total 的位置（下标自 i 数起）；无 → none
+abbrev pub scan-threshold : (i acc total : ℕ) → List ℕ → Option ℕ
+scan-threshold i acc total [] = none
+scan-threshold i acc total (x ∷ xs) =
+  cond (leb total (acc + x)) (some i) (scan-threshold (suc i) (acc + x) total xs)
+
+-- Per base quality 的单位置百分位扫描：offset 越界 → none
+abbrev pub pos-percentile : (total offset : ℕ) → List ℕ → Option ℕ
+pos-percentile total offset h =
+  cond (leb offset (length h))
+       (scan-threshold zero zero total (drop offset h))
+       none
+
+-- Per base quality 的当前位置加权和与计数（仅计 offset ≤ i < 150）
+abbrev pub wsum-go : (i offset : ℕ) → List ℕ → ℕ
+wsum-go i offset [] = 0
+wsum-go i offset (x ∷ xs) =
+  cond (leb offset i && ltb i 150) (x * (i - offset)) 0 + wsum-go (suc i) offset xs
+
+abbrev pub acount-go : (i offset : ℕ) → List ℕ → ℕ
+acount-go i offset [] = 0
+acount-go i offset (x ∷ xs) =
+  cond (leb offset i && ltb i 150) x 0 + acount-go (suc i) offset xs
+
+-- 递归上界预算：i<150 时 (150−i)·W，否则 0（W=150·2^64）
+abbrev pub wsum-bound : (i : ℕ) → ℕ
+wsum-bound i = cond (ltb i 150) ((150 - i) * 150 * 18446744073709551616) 0
+
+abbrev pub acount-bound : (i : ℕ) → ℕ
+acount-bound i = cond (ltb i 150) ((150 - i) * 18446744073709551616) 0
