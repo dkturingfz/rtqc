@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 
 from RattleGenerated.Prelude use ThisTarget
-from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal
+from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-overflow_add-result-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rtqc.specs use count
@@ -22,4 +22,10 @@ count_le_length b (x ∷ xs) = grind_qf (count_le_length b xs)
 pub core-count-overflow_add-n {𝓁} : core-count-overflow_add-n-goal {𝓁}
 core-count-overflow_add-n known =
   omega only (known.loop-x.invariant, count_le_length known.args.b known.args.xs.now,
+              known.ranges.xs-length, known.wide_words.address_space)
+
+pub core-gc_count-overflow_add-result {𝓁} : core-gc_count-overflow_add-result-goal {𝓁}
+core-gc_count-overflow_add-result known =
+  omega only (known.count_g.ensures.value, known.count_c.ensures.value,
+              count_le_length 71 known.args.xs.now, count_le_length 67 known.args.xs.now,
               known.ranges.xs-length, known.wide_words.address_space)

@@ -255,10 +255,10 @@ fn add_record(st: &mut Stats, seq_raw: &[u8], qual: &[u8]) {
     }
 
     // upper-case base counts (for Basic Statistics %GC): uses the verified core::count
-    st.cg += core::count(b'G', seq.as_slice()) as u64;
-    st.ca += core::count(b'A', seq.as_slice()) as u64;
-    st.ct += core::count(b'T', seq.as_slice()) as u64;
-    st.cc += core::count(b'C', seq.as_slice()) as u64;
+    st.cg += core::count_g(seq.as_slice()) as u64;
+    st.ca += core::count_a(seq.as_slice()) as u64;
+    st.ct += core::count_t(seq.as_slice()) as u64;
+    st.cc += core::count_c(seq.as_slice()) as u64;
 
     // length histogram
     if st.len_counts.len() <= seq_len {

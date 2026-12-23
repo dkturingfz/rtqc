@@ -42,3 +42,49 @@ pub fn gc_percent(a: u32, c: u32, g: u32, t: u32) -> usize
         (((g as u64) + (c as u64)) * 100 / acgt) as usize
     }
 }
+
+// ── 单碱基计数（specs.count-a/c/g/t/n） ──
+
+pub fn count_a(xs: &[u8]) -> usize
+    ensures { result ≡ specs.count-a xs.now }
+{
+    count(65, xs)
+}
+
+pub fn count_c(xs: &[u8]) -> usize
+    ensures { result ≡ specs.count-c xs.now }
+{
+    count(67, xs)
+}
+
+pub fn count_g(xs: &[u8]) -> usize
+    ensures { result ≡ specs.count-g xs.now }
+{
+    count(71, xs)
+}
+
+pub fn count_t(xs: &[u8]) -> usize
+    ensures { result ≡ specs.count-t xs.now }
+{
+    count(84, xs)
+}
+
+pub fn count_n(xs: &[u8]) -> usize
+    ensures { result ≡ specs.count-n xs.now }
+{
+    count(78, xs)
+}
+
+/// 序列长度（与 length 一致）
+pub fn seq_len(xs: &[u8]) -> usize
+    ensures { result ≡ specs.seq-len xs.now }
+{
+    xs.len()
+}
+
+/// GC 碱基数 = count_g + count_c（specs.gc-count）
+pub fn gc_count(xs: &[u8]) -> usize
+    ensures { result ≡ specs.gc-count xs.now }
+{
+    count_g(xs) + count_c(xs)
+}
