@@ -1,8 +1,10 @@
 // rtqc — FastQC-compatible sequencing QC tool written in Rattle, verified end-to-end.
 //
-// M2 (一期) 实现：单文件 FASTQ（普通文本）、stdin 暂未支持；
-// 模块 1 Basic Statistics / 2 Per base sequence quality / 4 Per sequence quality scores /
-// 5 Per base sequence content / 7 Per base N content / 8 Sequence Length Distribution。
+// 已实现：单文件 FASTQ（普通文本 + stdin）；
+// M2：模块 1 Basic Statistics / 2 Per base sequence quality / 4 Per sequence quality scores /
+//     5 Per base sequence content / 7 Per base N content / 8 Sequence Length Distribution；
+// M3：模块 3 Per tile sequence quality / 6 Per sequence GC content / 11 Adapter Content /
+//     12 Kmer Content（--kmers，默认禁用）+ Casava tile 头解析。
 // 输出：<stem>_fastqc/fastqc_data.txt 与 <stem>_fastqc/summary.txt
 // 语义对齐 FastQC v0.13.0（见 docs/modules/14-format-rules.md）。
 //
@@ -100,6 +102,43 @@ fn group_label(g: (usize, usize)) -> String {
 
 // ───────────────────────── 解析与统计 ─────────────────────────
 
+const ADAPTERS: [&[u8]; 6] = [
+    b"AGATCGGAAGAG",
+    b"TGGAATTCTCGG",
+    b"GATCGTCGGACT",
+    b"CTGTCTCTTATA",
+    b"AAAAAAAAAAAA",
+    b"GGGGGGGGGGGG",
+];
+
+const ADAPTER_NAMES: [&str; 6] = [
+    "Illumina Universal Adapter",
+    "Illumina Small RNA 3' Adapter",
+    "Illumina Small RNA 5' Adapter",
+    "Nextera Transposase Sequence",
+    "PolyA",
+    "PolyG",
+];
+
+struct TileHist {
+    tile: i32,
+    hists: Vec<Vec<u64>>, // [pos][char code]
+}
+
+struct KmerEntry {
+    seq: [u8; 7],
+    count: u64,
+    positions: Vec<u64>,
+}
+
+struct KmerResult {
+    seq: [u8; 7],
+    count: u64,
+    pvalue: f32,
+    obs: Vec<f32>,
+    max_obs: f32,
+}
+
 struct Stats {
     n_seqs: u64,
     total_bases: u64,
@@ -119,6 +158,24 @@ struct Stats {
     n_counts: Vec<u64>,
     notn_counts: Vec<u64>,
     len_counts: Vec<u64>, // [length]
+    // 06 Per sequence GC content
+    gc_dist: Vec<f64>,              // [gc percentage 0..100]
+    gc_models: Vec<(usize, Vec<f64>)>, // (truncated length, weight per pct)
+    // 11 Adapter Content
+    adapter_positions: Vec<Vec<u64>>, // [adapter][position]
+    adapter_longest_seq: usize,
+    // 03 Per tile sequence quality
+    tile_ignore: bool,
+    tile_total: u64,
+    tile_split_pos: i32,
+    tile_current_len: usize,
+    tile_hists: Vec<TileHist>,
+    // 12 Kmer Content
+    kmer_skip: u64,
+    kmer_longest: usize,
+    kmer_totals: Vec<u64>,
+    kmer_entries: Vec<KmerEntry>,
+    kmer_lookup: Vec<i64>,
 }
 
 fn new_stats() -> Stats {
@@ -141,6 +198,531 @@ fn new_stats() -> Stats {
         n_counts: Vec::new(),
         notn_counts: Vec::new(),
         len_counts: Vec::new(),
+        gc_dist: vec![0.0f64; 101],
+        gc_models: Vec::new(),
+        adapter_positions: vec![vec![0u64; 1]; 6],
+        adapter_longest_seq: 0,
+        tile_ignore: false,
+        tile_total: 0,
+        tile_split_pos: -1,
+        tile_current_len: 0,
+        tile_hists: Vec::new(),
+        kmer_skip: 0,
+        kmer_longest: 0,
+        kmer_totals: Vec::new(),
+        kmer_entries: Vec::new(),
+        kmer_lookup: vec![-1i64; 16384],
+    }
+}
+
+// ───────────────────────── 06 Per sequence GC content ─────────────────────────
+
+fn gc_pct_range(pos: usize, len: usize) -> (usize, usize) {
+    let lr = len as f64;
+    let mut low = (pos as f64) - 0.5;
+    let mut high = (pos as f64) + 0.5;
+    if low < 0.0 {
+        low = 0.0;
+    }
+    if high < 0.0 {
+        high = 0.0;
+    }
+    if high > lr {
+        high = lr;
+    }
+    if low > lr {
+        low = lr;
+    }
+    let lo = ((low * 100.0) / lr + 0.5) as usize;
+    let hi = ((high * 100.0) / lr + 0.5) as usize;
+    (lo, hi)
+}
+
+fn gc_model_weights(len: usize) -> Vec<f64> {
+    let mut claims: Vec<u64> = vec![0u64; 101];
+    for pos in 0..=len {
+        let (lo, hi) = gc_pct_range(pos, len);
+        for p in lo..=hi {
+            claims[p] += 1;
+        }
+    }
+    let mut weights: Vec<f64> = vec![0.0f64; 101];
+    for p in 0..101 {
+        weights[p] = 1.0 / (claims[p] as f64);
+    }
+    weights
+}
+
+fn add_gc_record(st: &mut Stats, seq: &[u8]) {
+    let seq_len = seq.len();
+    let glen: usize;
+    if seq_len > 1000 {
+        glen = (seq_len / 1000) * 1000;
+    } else if seq_len > 100 {
+        glen = (seq_len / 100) * 100;
+    } else {
+        glen = seq_len;
+    }
+    if glen == 0 {
+        return;
+    }
+    let mut gc = 0usize;
+    for i in 0..glen {
+        let b = seq[i];
+        if b == b'G' || b == b'C' {
+            gc += 1;
+        }
+    }
+    let mut idx: usize = 0;
+    let mut found = false;
+    for k in 0..st.gc_models.len() {
+        if st.gc_models[k].0 == glen {
+            idx = k;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        let w = gc_model_weights(glen);
+        st.gc_models.push((glen, w));
+        idx = st.gc_models.len() - 1;
+    }
+    let (lo, hi) = gc_pct_range(gc, glen);
+    for p in lo..=hi {
+        let inc = st.gc_models[idx].1[p];
+        st.gc_dist[p] += inc;
+    }
+}
+
+// ───────────────────────── 11 Adapter Content ─────────────────────────
+
+fn find_subslice(seq: &[u8], pat: &[u8]) -> Option<usize> {
+    if pat.len() > seq.len() {
+        return None;
+    }
+    let limit = seq.len() - pat.len();
+    let mut i = 0usize;
+    while i <= limit {
+        let mut j = 0usize;
+        while j < pat.len() && seq[i + j] == pat[j] {
+            j += 1;
+        }
+        if j == pat.len() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn add_adapter_record(st: &mut Stats, seq: &[u8]) {
+    let seq_len = seq.len();
+    if seq_len > st.adapter_longest_seq && seq_len > 12 {
+        st.adapter_longest_seq = seq_len;
+        let new_len = (st.adapter_longest_seq - 12) + 1;
+        for a in 0..6 {
+            let old_len = st.adapter_positions[a].len();
+            if old_len > 0 {
+                let last = st.adapter_positions[a][old_len - 1];
+                st.adapter_positions[a].resize(new_len, last);
+            } else {
+                st.adapter_positions[a].resize(new_len, 0);
+            }
+        }
+    }
+    for a in 0..6 {
+        match find_subslice(seq, ADAPTERS[a]) {
+            Some(idx) => {
+                if st.adapter_longest_seq >= 12 {
+                    let upper = st.adapter_longest_seq - 12;
+                    if idx <= upper {
+                        for i in idx..=upper {
+                            st.adapter_positions[a][i] += 1;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+// ───────────────────────── 03 Per tile sequence quality ─────────────────────────
+
+fn split_colons(header: &[u8]) -> Vec<&[u8]> {
+    let mut fields: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    for i in 0..header.len() {
+        if header[i] == b':' {
+            fields.push(&header[start..i]);
+            start = i + 1;
+        }
+    }
+    fields.push(&header[start..]);
+    while fields.len() > 0 && fields[fields.len() - 1].len() == 0 {
+        fields.pop();
+    }
+    fields
+}
+
+fn parse_java_int(s: &[u8]) -> Option<i32> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'+' {
+        i = 1;
+    } else if s[0] == b'-' {
+        neg = true;
+        i = 1;
+    }
+    if i >= s.len() {
+        return None;
+    }
+    let mut val: i64 = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        val = val * 10 + ((b - b'0') as i64);
+        if neg {
+            if -val < -2147483648 {
+                return None;
+            }
+        } else if val > 2147483647 {
+            return None;
+        }
+        i += 1;
+    }
+    if neg {
+        Some((-val) as i32)
+    } else {
+        Some(val as i32)
+    }
+}
+
+fn tile_from_header(header: &[u8], split_pos: &mut i32) -> Option<i32> {
+    let fields = split_colons(header);
+    let n = fields.len();
+    if *split_pos >= 0 {
+        let sp = (*split_pos) as usize;
+        if n <= sp {
+            return None;
+        }
+        return parse_java_int(fields[sp]);
+    } else if n >= 7 {
+        *split_pos = 4;
+        return parse_java_int(fields[4]);
+    } else if n >= 5 {
+        *split_pos = 2;
+        return parse_java_int(fields[2]);
+    }
+    None
+}
+
+fn add_tile_record(st: &mut Stats, header: &[u8], qual: &[u8]) {
+    if st.tile_ignore {
+        return;
+    }
+    let qlen = qual.len();
+    if qlen == 0 {
+        return;
+    }
+    st.tile_total += 1;
+    let tc = st.tile_total;
+    if tc > 10000 && tc % 10 != 0 {
+        return;
+    }
+    let tile: i32;
+    match tile_from_header(header, &mut st.tile_split_pos) {
+        Some(t) => {
+            tile = t;
+        }
+        None => {
+            st.tile_ignore = true;
+            return;
+        }
+    }
+    if st.tile_current_len < qlen {
+        for ti in 0..st.tile_hists.len() {
+            while st.tile_hists[ti].hists.len() < qlen {
+                st.tile_hists[ti].hists.push(vec![0u64; QUAL_MAX]);
+            }
+        }
+        st.tile_current_len = qlen;
+    }
+    let mut idx: usize = 0;
+    let mut found = false;
+    for ti in 0..st.tile_hists.len() {
+        if st.tile_hists[ti].tile == tile {
+            idx = ti;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        if st.tile_hists.len() > 2500 {
+            eprintln!("Too many tiles (>2500) so giving up trying to do per-tile qualities since we're probably parsing the file wrongly");
+            st.tile_ignore = true;
+            st.tile_hists.clear();
+            return;
+        }
+        let mut h: Vec<Vec<u64>> = Vec::new();
+        for _ in 0..st.tile_current_len {
+            h.push(vec![0u64; QUAL_MAX]);
+        }
+        st.tile_hists.push(TileHist { tile: tile, hists: h });
+        idx = st.tile_hists.len() - 1;
+    }
+    for i in 0..qlen {
+        let ch = qual[i] as usize;
+        if ch < QUAL_MAX {
+            st.tile_hists[idx].hists[i][ch] += 1;
+        }
+    }
+}
+
+// ───────────────────────── 12 Kmer Content ─────────────────────────
+
+fn kmer_code(w: &[u8]) -> Option<usize> {
+    let mut c: usize = 0;
+    for i in 0..7 {
+        let v: usize;
+        if w[i] == b'A' {
+            v = 0;
+        } else if w[i] == b'C' {
+            v = 1;
+        } else if w[i] == b'G' {
+            v = 2;
+        } else if w[i] == b'T' {
+            v = 3;
+        } else {
+            return None;
+        }
+        c = c * 4 + v;
+    }
+    Some(c)
+}
+
+fn add_kmer_record(st: &mut Stats, seq: &[u8]) {
+    st.kmer_skip += 1;
+    if st.kmer_skip % 50 != 0 {
+        return;
+    }
+    let slen = if seq.len() > 500 { 500 } else { seq.len() };
+    if slen > st.kmer_longest {
+        st.kmer_longest = slen;
+    }
+    if slen < 7 {
+        return;
+    }
+    let last = slen - 7;
+    for i in 0..=last {
+        let w = &seq[i..i + 7];
+        if i >= st.kmer_totals.len() {
+            st.kmer_totals.resize(i + 1, 0);
+        }
+        let mut has_n = false;
+        for j in 0..7 {
+            if w[j] == b'N' {
+                has_n = true;
+            }
+        }
+        if has_n {
+            continue;
+        }
+        st.kmer_totals[i] += 1;
+        let code = kmer_code(w);
+        let mut found: i64 = -1;
+        match code {
+            Some(c) => {
+                found = st.kmer_lookup[c];
+            }
+            None => {
+                for e in 0..st.kmer_entries.len() {
+                    let mut same = true;
+                    for j in 0..7 {
+                        if st.kmer_entries[e].seq[j] != w[j] {
+                            same = false;
+                        }
+                    }
+                    if same {
+                        found = e as i64;
+                        break;
+                    }
+                }
+            }
+        }
+        if found >= 0 {
+            let ei = found as usize;
+            st.kmer_entries[ei].count += 1;
+            if i >= st.kmer_entries[ei].positions.len() {
+                st.kmer_entries[ei].positions.resize(i + 1, 0);
+            }
+            st.kmer_entries[ei].positions[i] += 1;
+        } else {
+            let mut key = [0u8; 7];
+            for j in 0..7 {
+                key[j] = w[j];
+            }
+            let mut pos: Vec<u64> = vec![0u64; last + 1];
+            pos[i] = 1;
+            let idx = st.kmer_entries.len();
+            st.kmer_entries.push(KmerEntry { seq: key, count: 1, positions: pos });
+            match code {
+                Some(c) => {
+                    st.kmer_lookup[c] = idx as i64;
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn kmer_bucket(key: &[u8; 7]) -> usize {
+    // Java Hashtable with capacity 16384: index = (hashCode & 0x7fffffff) % 16384
+    let mut h: i64 = 0;
+    for i in 0..7 {
+        h = (h * 31 + (key[i] as i64)) & 0x7fffffff;
+    }
+    (h % 16384) as usize
+}
+
+fn kmer_ln_gamma(x: f64) -> f64 {
+    let coeffs: [f64; 15] = [
+        0.99999999999999709182,
+        57.156235665862923517,
+        -59.597960355475491248,
+        14.136097974741747174,
+        -0.49191381609762019978,
+        0.33994649984811888699e-4,
+        0.46523628927048575665e-4,
+        -0.98374475304879564677e-4,
+        0.15808870322491248884e-3,
+        -0.21026444172410488319e-3,
+        0.21743961811521264320e-3,
+        -0.16431810653676389022e-3,
+        0.84418223983852743293e-4,
+        -0.26190838401581408670e-4,
+        0.36899182659531622704e-5,
+    ];
+    let g: f64 = 607.0 / 128.0;
+    let mut sum = 0.0f64;
+    let mut i: usize = 14;
+    while i > 0 {
+        sum += coeffs[i] / (x + (i as f64));
+        i -= 1;
+    }
+    sum += coeffs[0];
+    let tmp = x + g + 0.5;
+    let two_pi: f64 = 2.0 * 3.141592653589793;
+    (x + 0.5) * tmp.ln_nearest() - tmp + 0.5 * two_pi.ln_nearest() + (sum / x).ln_nearest()
+}
+
+fn kmer_log_beta(a: f64, b: f64) -> f64 {
+    kmer_ln_gamma(a) + kmer_ln_gamma(b) - kmer_ln_gamma(a + b)
+}
+
+fn kmer_beta_cf(x: f64, a: f64, b: f64) -> f64 {
+    let small = 1e-50f64;
+    let mut h_prev = 1.0f64;
+    let mut d_prev = 0.0f64;
+    let mut c_prev = h_prev;
+    let mut h_n = h_prev;
+    let mut n: usize = 1;
+    while n < 1000000 {
+        let b_n: f64;
+        if n % 2 == 0 {
+            let m = (n as f64) / 2.0;
+            b_n = (m * (b - m) * x) / ((a + 2.0 * m - 1.0) * (a + 2.0 * m));
+        } else {
+            let m = ((n as f64) - 1.0) / 2.0;
+            b_n = -((a + m) * (a + b + m) * x) / ((a + 2.0 * m) * (a + 2.0 * m + 1.0));
+        }
+        let mut d_n = 1.0 + b_n * d_prev;
+        if d_n.abs() <= small {
+            d_n = small;
+        }
+        let mut c_n = 1.0 + b_n / c_prev;
+        if c_n.abs() <= small {
+            c_n = small;
+        }
+        d_n = 1.0 / d_n;
+        let delta_n = c_n * d_n;
+        h_n = h_prev * delta_n;
+        if (delta_n - 1.0).abs() < 1e-14 {
+            break;
+        }
+        d_prev = d_n;
+        c_prev = c_n;
+        h_prev = h_n;
+        n += 1;
+    }
+    h_n
+}
+
+fn kmer_reg_beta(x: f64, a: f64, b: f64) -> f64 {
+    if x > (a + 1.0) / (2.0 + b + a) && 1.0 - x <= (b + 1.0) / (2.0 + b + a) {
+        1.0 - kmer_reg_beta(1.0 - x, b, a)
+    } else {
+        let log_term = (a * x.ln_nearest()) + (b * (-x).ln_1p_nearest()) - a.ln_nearest() - kmer_log_beta(a, b);
+        log_term.exp_nearest() * (1.0 / kmer_beta_cf(x, a, b))
+    }
+}
+
+fn kmer_binom_cum(trials: u64, p: f64, x: u64) -> f64 {
+    if x >= trials {
+        1.0
+    } else {
+        1.0 - kmer_reg_beta(p, (x + 1) as f64, (trials - x) as f64)
+    }
+}
+
+fn jfloat(x: f32) -> String {
+    if x.is_nan() {
+        return String::from("NaN");
+    }
+    let ax = x.abs();
+    if ax != 0.0 && (ax < 0.001 || ax >= 10000000.0) {
+        let raw = format!("{:e}", x);
+        let b = raw.as_bytes();
+        let mut epos = b.len();
+        for i in 0..b.len() {
+            if b[i] == b'e' {
+                epos = i;
+                break;
+            }
+        }
+        let mut out = String::new();
+        let mant = &raw[0..epos];
+        out.push_str(mant);
+        let mut has_dot = false;
+        for i in 0..mant.len() {
+            if mant.as_bytes()[i] == b'.' {
+                has_dot = true;
+            }
+        }
+        if !has_dot {
+            out.push_str(".0");
+        }
+        out.push('E');
+        out.push_str(&raw[epos + 1..]);
+        return out;
+    }
+    let s = format!("{}", x);
+    let b = s.as_bytes();
+    let mut has_dot = false;
+    for i in 0..b.len() {
+        if b[i] == b'.' || b[i] == b'e' || b[i] == b'E' {
+            has_dot = true;
+        }
+    }
+    if has_dot {
+        s
+    } else {
+        format!("{}.0", s)
     }
 }
 
@@ -148,7 +730,7 @@ fn upper(b: u8) -> u8 {
     core::upper_byte(b)
 }
 
-fn add_record(st: &mut Stats, seq_raw: &[u8], qual: &[u8]) {
+fn add_record(st: &mut Stats, header: &[u8], seq_raw: &[u8], qual: &[u8], kmers_on: bool) {
     let mut seq: Vec<u8> = Vec::new();
     for i in 0..seq_raw.len() {
         seq.push(upper(seq_raw[i]));
@@ -228,13 +810,20 @@ fn add_record(st: &mut Stats, seq_raw: &[u8], qual: &[u8]) {
         let avg = sum / qual_len;
         st.avg_qual[avg] += 1;
     }
+
+    add_gc_record(st, seq.as_slice());
+    add_adapter_record(st, seq.as_slice());
+    add_tile_record(st, header, qual);
+    if kmers_on {
+        add_kmer_record(st, seq.as_slice());
+    }
 }
 
 const TRUNC_MSG: &str = "Ran out of data in the middle of a fastq entry.  Your file is probably truncated";
 
 /// 解析 FASTQ（严格 4 行制；记录之间空行跳过；seq 统一 uppercase）。
 /// 错误消息对齐 FastQC v0.13.0 的 FastQFile（行号为 1-based 的文件行号）。
-fn parse(data: &[u8]) -> Result<Stats, String> {
+fn parse(data: &[u8], kmers_on: bool) -> Result<Stats, String> {
     let mut lines: Vec<&[u8]> = Vec::new();
     let n = data.len();
     let mut i = 0usize;
@@ -284,7 +873,7 @@ fn parse(data: &[u8]) -> Result<Stats, String> {
         }
         let qual = lines[li];
         li += 1;
-        add_record(&mut st, seq, qual);
+        add_record(&mut st, header, seq, qual, kmers_on);
     }
     Ok(st)
 }
@@ -463,6 +1052,70 @@ fn module_per_base_quality(st: &Stats, filename: &str, mode: u8, offset: usize, 
     add_module(p, "Per base sequence quality", status, filename, &body);
 }
 
+fn module_per_tile_quality(st: &Stats, filename: &str, mode: u8, offset: usize, p: &mut Parts) {
+    if st.tile_ignore || st.tile_current_len == 0 {
+        return;
+    }
+    let groups = make_groups(st.tile_current_len, mode);
+    let ntiles = st.tile_hists.len();
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..ntiles {
+        order.push(i);
+    }
+    for i in 0..ntiles {
+        for j in (i + 1)..ntiles {
+            if st.tile_hists[order[j]].tile < st.tile_hists[order[i]].tile {
+                let tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+    }
+    let mut means: Vec<Vec<f64>> = Vec::new();
+    for t in 0..ntiles {
+        let mut row: Vec<f64> = Vec::new();
+        let th = &st.tile_hists[order[t]].hists;
+        for gi in 0..groups.len() {
+            row.push(group_mean(th, groups[gi], offset));
+        }
+        means.push(row);
+    }
+    let mut avg: Vec<f64> = vec![0.0f64; groups.len()];
+    for t in 0..ntiles {
+        for gi in 0..groups.len() {
+            avg[gi] += means[t][gi];
+        }
+    }
+    for gi in 0..groups.len() {
+        avg[gi] /= ntiles as f64;
+    }
+    let mut max_dev = 0.0f64;
+    for gi in 0..groups.len() {
+        for t in 0..ntiles {
+            means[t][gi] -= avg[gi];
+            let d = means[t][gi].abs();
+            if d > max_dev {
+                max_dev = d;
+            }
+        }
+    }
+    let status: u8 = if max_dev > 10.0 { 2 } else if max_dev > 5.0 { 1 } else { 0 };
+    let mut body = String::new();
+    body.push_str("#Tile\tBase\tMean\n");
+    for t in 0..ntiles {
+        let tile = st.tile_hists[order[t]].tile;
+        for gi in 0..groups.len() {
+            body.push_str(&format!("{}", tile));
+            body.push('\t');
+            body.push_str(&group_label(groups[gi]));
+            body.push('\t');
+            body.push_str(&jdouble(means[t][gi]));
+            body.push('\n');
+        }
+    }
+    add_module(p, "Per tile sequence quality", status, filename, &body);
+}
+
 fn module_per_sequence_quality(st: &Stats, filename: &str, offset: usize, p: &mut Parts) {
     // find first/last non-empty average-score bin
     let mut first: usize = QUAL_MAX;
@@ -546,6 +1199,79 @@ fn module_per_base_content(st: &Stats, filename: &str, mode: u8, p: &mut Parts) 
         body.push('\n');
     }
     add_module(p, "Per base sequence content", status, filename, &body);
+}
+
+fn module_per_sequence_gc(st: &Stats, filename: &str, p: &mut Parts) {
+    let dist = &st.gc_dist;
+    let mut total = 0.0f64;
+    let mut first_mode: usize = 0;
+    let mut mode_count = 0.0f64;
+    for i in 0..101 {
+        total += dist[i];
+        if dist[i] > mode_count {
+            mode_count = dist[i];
+            first_mode = i;
+        }
+    }
+    let mut mode = 0.0f64;
+    let mut mode_dups = 0usize;
+    let mut fell_top = true;
+    let mut i = first_mode;
+    while i < 101 {
+        if dist[i] > dist[first_mode] - (dist[first_mode] / 10.0) {
+            mode += i as f64;
+            mode_dups += 1;
+        } else {
+            fell_top = false;
+            break;
+        }
+        i += 1;
+    }
+    let mut fell_bottom = true;
+    let mut j: i64 = (first_mode as i64) - 1;
+    while j >= 0 {
+        let ji = j as usize;
+        if dist[ji] > dist[first_mode] - (dist[first_mode] / 10.0) {
+            mode += ji as f64;
+            mode_dups += 1;
+        } else {
+            fell_bottom = false;
+            break;
+        }
+        j -= 1;
+    }
+    if fell_bottom || fell_top {
+        mode = first_mode as f64;
+    } else {
+        mode /= mode_dups as f64;
+    }
+    let mut stdev = 0.0f64;
+    for i in 0..101 {
+        let d = (i as f64) - mode;
+        stdev += d * d * dist[i];
+    }
+    stdev /= total - 1.0;
+    stdev = stdev.sqrt();
+    let lhs = 1.0 / (2.0 * 3.141592653589793 * stdev * stdev).sqrt();
+    let e: f64 = 2.718281828459045;
+    let mut deviation = 0.0f64;
+    for i in 0..101 {
+        let d = (i as f64) - mode;
+        let rhs = e.powf(0.0 - (d * d / (2.0 * stdev * stdev)));
+        let theo = (lhs * rhs) * total;
+        deviation += (theo - dist[i]).abs();
+    }
+    deviation /= total;
+    deviation *= 100.0;
+    let status: u8 = if deviation > 30.0 { 2 } else if deviation > 15.0 { 1 } else { 0 };
+    let mut body = String::new();
+    body.push_str("#GC Content\tCount\n");
+    for i in 0..101 {
+        body.push_str(&format!("{}\t", i));
+        body.push_str(&jdouble(dist[i]));
+        body.push('\n');
+    }
+    add_module(p, "Per sequence GC content", status, filename, &body);
 }
 
 fn module_per_base_n(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
@@ -685,6 +1411,226 @@ fn module_length_distribution(st: &Stats, filename: &str, mode: u8, p: &mut Part
     add_module(p, "Sequence Length Distribution", status, filename, &body);
 }
 
+fn module_adapter_content(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
+    if 12 > st.adapter_longest_seq {
+        add_module(p, "Adapter Content", 1, filename, "");
+        return;
+    }
+    let mut max_len = 0usize;
+    for a in 0..6 {
+        if st.adapter_positions[a].len() > max_len {
+            max_len = st.adapter_positions[a].len();
+        }
+    }
+    let groups = make_groups(max_len, mode);
+    let total = st.n_seqs as f64;
+    let mut enrich: Vec<Vec<f64>> = Vec::new();
+    for gi in 0..groups.len() {
+        let g = groups[gi];
+        let mut row: Vec<f64> = Vec::new();
+        for a in 0..6 {
+            let mut sum = 0.0f64;
+            let pos = &st.adapter_positions[a];
+            let mut pidx = g.0 - 1;
+            while pidx < g.1 && pidx < pos.len() {
+                sum += ((pos[pidx] as f64) * 100.0) / total;
+                pidx += 1;
+            }
+            sum /= ((g.1 - g.0) + 1) as f64;
+            row.push(sum);
+        }
+        enrich.push(row);
+    }
+    let mut status: u8 = 0;
+    for gi in 0..groups.len() {
+        for a in 0..6 {
+            if enrich[gi][a] > 10.0 {
+                status = 2;
+            }
+        }
+    }
+    if status == 0 {
+        let mut warn = false;
+        for gi in 0..groups.len() {
+            for a in 0..6 {
+                if enrich[gi][a] > 5.0 {
+                    warn = true;
+                }
+            }
+        }
+        if warn {
+            status = 1;
+        }
+    }
+    let mut body = String::new();
+    body.push_str("#Position");
+    for a in 0..6 {
+        body.push('\t');
+        body.push_str(ADAPTER_NAMES[a]);
+    }
+    body.push('\n');
+    for gi in 0..groups.len() {
+        body.push_str(&group_label(groups[gi]));
+        for a in 0..6 {
+            body.push('\t');
+            body.push_str(&jdouble(enrich[gi][a]));
+        }
+        body.push('\n');
+    }
+    add_module(p, "Adapter Content", status, filename, &body);
+}
+
+fn module_kmer_content(st: &Stats, filename: &str, mode: u8, p: &mut Parts) {
+    let npos = if st.kmer_longest >= 7 {
+        st.kmer_longest - 7 + 1
+    } else {
+        0
+    };
+    let groups = make_groups(npos, mode);
+    let mut total_all: u64 = 0;
+    for i in 0..st.kmer_totals.len() {
+        total_all += st.kmer_totals[i];
+    }
+    // Emulate Java Hashtable enumeration order: buckets descending, chain newest first.
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..16384 {
+        buckets.push(Vec::new());
+    }
+    for ei in 0..st.kmer_entries.len() {
+        let b = kmer_bucket(&st.kmer_entries[ei].seq);
+        buckets[b].push(ei);
+    }
+    let mut enum_order: Vec<usize> = Vec::new();
+    let mut b = 16384usize;
+    while b > 0 {
+        b -= 1;
+        let mut k = buckets[b].len();
+        while k > 0 {
+            k -= 1;
+            enum_order.push(buckets[b][k]);
+        }
+    }
+    let mut enriched: Vec<KmerResult> = Vec::new();
+    for oi in 0..enum_order.len() {
+        let ei = enum_order[oi];
+        let count = st.kmer_entries[ei].count;
+        let expected: f32 = (count as f32) / (total_all as f32);
+        let mut obs: Vec<f32> = Vec::new();
+        let mut pvals: Vec<f32> = Vec::new();
+        for gi in 0..groups.len() {
+            let g = groups[gi];
+            let mut tcount: u64 = 0;
+            let mut thits: u64 = 0;
+            let pos_len = st.kmer_entries[ei].positions.len();
+            let mut pp = g.0 - 1;
+            while pp < g.1 && pp < pos_len {
+                tcount += st.kmer_totals[pp];
+                thits += st.kmer_entries[ei].positions[pp];
+                pp += 1;
+            }
+            let predicted: f32 = expected * (tcount as f32);
+            let oe: f32 = (thits as f32) / predicted;
+            obs.push(oe);
+            let mut pv: f32 = 1.0;
+            if (thits as f32) > predicted {
+                let cum = kmer_binom_cum(tcount, expected as f64, thits);
+                let tail = 1.0 - cum;
+                pv = (tail * 16384.0f64) as f32;
+            }
+            pvals.push(pv);
+        }
+        let mut lowest: f32 = 1.0;
+        for gi in 0..groups.len() {
+            if (pvals[gi] as f64) < 0.01 && (obs[gi] as f64) > 5.0 {
+                if pvals[gi] < lowest {
+                    lowest = pvals[gi];
+                }
+            }
+        }
+        if (lowest as f64) < 0.01 {
+            let mut max_obs: f32 = 0.0;
+            for gi in 0..obs.len() {
+                if obs[gi] > max_obs {
+                    max_obs = obs[gi];
+                }
+            }
+            let mut key = [0u8; 7];
+            for j in 0..7 {
+                key[j] = st.kmer_entries[ei].seq[j];
+            }
+            enriched.push(KmerResult {
+                seq: key,
+                count: count,
+                pvalue: lowest,
+                obs: obs,
+                max_obs: max_obs,
+            });
+        }
+    }
+    // Stable insertion sort by maxObsExp descending (Java Float.compare order).
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..enriched.len() {
+        order.push(i);
+    }
+    for i in 1..order.len() {
+        let cur = order[i];
+        let mut j = i;
+        while j > 0 && enriched[order[j - 1]].max_obs < enriched[cur].max_obs {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = cur;
+    }
+    let mut status: u8 = 0;
+    if order.len() > 0 {
+        let pv = enriched[order[0]].pvalue as f64;
+        let score = 0.0 - pv.log10_nearest();
+        if score > 5.0 {
+            status = 2;
+        } else if score > 2.0 {
+            status = 1;
+        }
+    }
+    let mut body = String::new();
+    if order.len() > 0 {
+        body.push_str("#Sequence\tCount\tPValue\tObs/Exp Max\tMax Obs/Exp Position\n");
+        let mut nr = order.len();
+        if nr > 20 {
+            nr = 20;
+        }
+        for ri in 0..nr {
+            let er = order[ri];
+            let mut seq_str = String::new();
+            for j in 0..7 {
+                seq_str.push(enriched[er].seq[j] as char);
+            }
+            body.push_str(&seq_str);
+            body.push('\t');
+            body.push_str(&format!("{}", enriched[er].count * 5));
+            body.push('\t');
+            body.push_str(&jfloat(enriched[er].pvalue));
+            body.push('\t');
+            body.push_str(&jfloat(enriched[er].max_obs));
+            body.push('\t');
+            let mut maxv: f32 = 0.0;
+            let mut position: usize = 0;
+            for gi in 0..enriched[er].obs.len() {
+                if enriched[er].obs[gi] > maxv {
+                    maxv = enriched[er].obs[gi];
+                    position = gi + 1;
+                }
+            }
+            if position == 0 {
+                eprintln!("No value > 0 for {}", seq_str);
+                position = 1;
+            }
+            body.push_str(&group_label(groups[position - 1]));
+            body.push('\n');
+        }
+    }
+    add_module(p, "Kmer Content", status, filename, &body);
+}
+
 // ───────────────────────── main ─────────────────────────
 
 fn base_name(path: &str) -> String {
@@ -759,6 +1705,7 @@ struct Opts {
     outdir: Option<String>,
     group_mode: u8, // 0 linear, 1 nogroup, 2 expgroup
     phred64: bool,
+    kmers: bool,
 }
 
 fn process_one(path: &str, is_stdin: bool, opts: &Opts) -> u8 {
@@ -789,7 +1736,7 @@ fn process_one(path: &str, is_stdin: bool, opts: &Opts) -> u8 {
     }
 
     let display_name = display_name_of(path);
-    let st = match parse(&data) {
+    let st = match parse(&data, opts.kmers) {
         Ok(s) => s,
         Err(msg) => {
             eprintln!("Failed to process file {}", display_name);
@@ -835,10 +1782,16 @@ fn process_one(path: &str, is_stdin: bool, opts: &Opts) -> u8 {
 
     module_basic_stats(&st, &display_name, encoding, &mut p);
     module_per_base_quality(&st, &display_name, opts.group_mode, offset, &mut p);
+    module_per_tile_quality(&st, &display_name, opts.group_mode, offset, &mut p);
     module_per_sequence_quality(&st, &display_name, offset, &mut p);
     module_per_base_content(&st, &display_name, opts.group_mode, &mut p);
+    module_per_sequence_gc(&st, &display_name, &mut p);
     module_per_base_n(&st, &display_name, opts.group_mode, &mut p);
     module_length_distribution(&st, &display_name, opts.group_mode, &mut p);
+    module_adapter_content(&st, &display_name, opts.group_mode, &mut p);
+    if opts.kmers {
+        module_kmer_content(&st, &display_name, opts.group_mode, &mut p);
+    }
 
     // output directory: -o/--outdir if given; else beside the input file; stdin -> cwd
     let out_base: String;
@@ -883,6 +1836,7 @@ fn run() -> u8 {
         outdir: None,
         group_mode: 0,
         phred64: false,
+        kmers: false,
     };
     let mut files: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -902,6 +1856,8 @@ fn run() -> u8 {
             opts.group_mode = 2;
         } else if a == "--phred64" {
             opts.phred64 = true;
+        } else if a == "--kmers" {
+            opts.kmers = true;
         } else if a == "-o" || a == "--outdir" {
             if i + 1 < args.len() {
                 i += 1;
@@ -909,7 +1865,7 @@ fn run() -> u8 {
             }
         } else if a == "-q" || a == "--quiet" || a == "--extract" || a == "--noextract" || a == "--delete" || a == "--svg" || a == "--casava" || a == "--nofilter" || a == "--nano" {
             // accepted, no effect in rtqc (no zip/html output; casava grouping not yet implemented)
-        } else if a == "-t" || a == "--threads" || a == "--memory" || a == "-k" || a == "--kmers" || a == "--min_length" || a == "--dup_length" || a == "-c" || a == "--contaminants" || a == "-a" || a == "--adapters" || a == "-l" || a == "--limits" || a == "-d" || a == "--dir" || a == "-j" || a == "--java" || a == "-f" || a == "--format" {
+        } else if a == "-t" || a == "--threads" || a == "--memory" || a == "-k" || a == "--min_length" || a == "--dup_length" || a == "-c" || a == "--contaminants" || a == "-a" || a == "--adapters" || a == "-l" || a == "--limits" || a == "-d" || a == "--dir" || a == "-j" || a == "--java" || a == "-f" || a == "--format" {
             i += 1; // skip option value (accepted; single-thread / fastq-only for now)
         } else if a.starts_with('-') && a.len() > 1 {
             // unknown option: ignore (be permissive)

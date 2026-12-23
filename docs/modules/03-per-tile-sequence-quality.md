@@ -1,6 +1,6 @@
 # 03 Per tile sequence quality（二期）
 
-> 状态：☐ 规约中（二期）｜输出顺序：第 3 个模块｜依赖：header（Casava 1.8 tile 号）、qual、group(pos)
+> 状态：✔ 已验证（M3，与 FastQC v0.13.0 逐字节一致）｜输出顺序：第 3 个模块｜依赖：header（Casava 1.8 tile 号）、qual、group(pos)
 
 ## 1. 输出格式（✅ 2026-12-23 Casava 实测确认）
 

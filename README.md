@@ -14,7 +14,8 @@
 |---|---|---|
 | **M1** | **算法规约：12 模块算法、阈值、输出格式、边界语义的源码级核对** | ✅ 完成 |
 | M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | ✅ 功能完成：黄金 7/7 逐字节一致（**Java FastQC v0.13.0 基线**）；stdin(`stdin:NAME`)、`--nogroup`/`--outdir`/`--phred64`、错误路径对齐 ✓；已验证并接入 19 个纯函数（`core.rt`：count、upper_byte、gc_percent、count_a/c/g/t/n、seq_len、gc_count、sum_u64、median_length、pos_percentile、pos_mean_parts、percentile_of、group_percentile_parts、group_mean_value、linear_interval、make_groups）；全部统计/分组纯函数已迁入 plain Rattle 并带 AnTT 规约与证明 |
-| M3–M6 | 二期模块、哈希模块、gzip、多文件与性能（目标：超过 FastQC-Rust v1.1） | 规划中 |
+| M3 | 二期：Per tile、Per sequence GC content（理论分布）、Adapter Content、Kmer Content（`--kmers` 开启，默认禁用）+ Casava tile 头解析 | ✅ 完成：模块 3/6/11 纳入黄金逐字节对比 7/7 全过；Kmer 启用路径与启用 kmer 的 FastQC v0.13.0 对比一致；`--nogroup`/`--phred64` 回归通过 |
+| M4–M6 | 哈希模块（duplication/overrepresented + 自定义接头库）、gzip、多文件与性能（目标：超过 FastQC-Rust v1.1） | 规划中 |
 
 ### 本地运行 / 测试
 

@@ -13,16 +13,16 @@
 | — | FASTQ 解析与编码探测 | [13-fastq-parser.md](13-fastq-parser.md) | ✅ | ☑ 已固化（源码确认：4行制/编码/uppercase/colorspace/casava） |
 | 1 | Basic Statistics | [01-basic-statistics.md](01-basic-statistics.md) | ✅ | ☑ 已固化 |
 | 2 | Per base sequence quality | [02-per-base-sequence-quality.md](02-per-base-sequence-quality.md) | ✅ | ☑ 已固化 |
-| 3 | Per tile sequence quality | [03-per-tile-sequence-quality.md](03-per-tile-sequence-quality.md) | 二期 | ☑ 已固化 |
+| 3 | Per tile sequence quality | [03-per-tile-sequence-quality.md](03-per-tile-sequence-quality.md) | 二期 | ✔ 已验证（M3） |
 | 4 | Per sequence quality scores | [04-per-sequence-quality-scores.md](04-per-sequence-quality-scores.md) | ✅ | ☑ 已固化（阈值阈值已确认；众数tie-break细节⚠️小项） |
 | 5 | Per base sequence content | [05-per-base-sequence-content.md](05-per-base-sequence-content.md) | ✅ | ☑ 已固化 |
-| 6 | Per sequence GC content | [06-per-sequence-gc-content.md](06-per-sequence-gc-content.md) | 二期 | ☑ 已固化 |
+| 6 | Per sequence GC content | [06-per-sequence-gc-content.md](06-per-sequence-gc-content.md) | 二期 | ✔ 已验证（M3） |
 | 7 | Per base N content | [07-per-base-n-content.md](07-per-base-n-content.md) | ✅ | ☑ 已固化 |
 | 8 | Sequence Length Distribution | [08-sequence-length-distribution.md](08-sequence-length-distribution.md) | ✅ | ☑ 已固化 |
 | 9 | Sequence Duplication Levels | [09-sequence-duplication-levels.md](09-sequence-duplication-levels.md) | 二期 | ☑ 已固化 |
 | 10 | Overrepresented sequences | [10-overrepresented-sequences.md](10-overrepresented-sequences.md) | 二期 | ☑ 已固化 |
-| 11 | Adapter Content | [11-adapter-content.md](11-adapter-content.md) | 二期 | ☑ 已固化 |
-| 12 | K-mer Content | [12-kmer-content.md](12-kmer-content.md) | 二期（**默认禁用**，见 14 §6） | ☐ 规约中（启用路径待实测） |
+| 11 | Adapter Content | [11-adapter-content.md](11-adapter-content.md) | 二期 | ✔ 已验证（M3） |
+| 12 | K-mer Content | [12-kmer-content.md](12-kmer-content.md) | 二期（**默认禁用**，见 14 §6） | ✔ 已验证（M3：`--kmers` 开启路径已实测） |
 | — | **全局规则（阈值表/分组/格式化/边界）** | [14-format-rules.md](14-format-rules.md) | — | ✅ M1 完成：16 项源码核对（§9+§10）+ 解析器，余 6 小尾巴（§10.8） |
 
 状态流转：☐ 规约中 → ☑ 已固化（可开工）→ ⚒ 已实现 → ✔ 已验证（`bazel build` 全绿 + 黄金 diff 为零）

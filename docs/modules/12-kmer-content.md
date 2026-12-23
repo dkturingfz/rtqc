@@ -1,6 +1,6 @@
 # 12 K-mer Content（二期，最后一个）
 
-> 状态：☐ 规约中（二期）｜**默认禁用**（✅ v0.13.0 limits.txt `kmer ignore 1`——data 与 summary 均不出现，4 个测试文件实测确认）；rtqc 同样默认关、`--kmers` 开启
+> 状态：✔ 已验证（M3，`--kmers` 开启；与启用 kmer 的 FastQC v0.13.0 逐字节一致）｜**默认禁用**（✅ v0.13.0 limits.txt `kmer ignore 1`——data 与 summary 均不出现，4 个测试文件实测确认）；rtqc 同样默认关、`--kmers` 开启
 > ⚠️ **k=7**（源码 `MIN_KMER_SIZE=MAX_KMER_SIZE=7`，非旧文档的 5-mer！4^7=16384 个 kmer × 位置）｜计算量最重的模块
 
 ## 1. 输出格式

@@ -3,10 +3,12 @@
 
 For every tests/fastq/*.fastq:
   - run `rtqc <file>` in a scratch directory
-  - compare the sections of fastqc_data.txt for the modules implemented in M2
-    (byte-for-byte), and the matching summary.txt lines
-  - modules not yet implemented (M3+: GC content, duplication, overrepresented,
-    adapter, per tile, kmer) are ignored on the golden side.
+  - compare the sections of fastqc_data.txt for the modules implemented so far
+    (M2 + M3: Basic, per-base quality, per-tile quality, per-seq quality,
+    per-base content, per-seq GC, N content, length distribution, adapter;
+    byte-for-byte), and the matching summary.txt lines
+  - modules not yet implemented (M4: duplication, overrepresented; kmer is
+    default-disabled) are ignored on the golden side.
 
 Usage: tests/compare_golden.py [--bin PATH] [--verbose]
 """
@@ -21,10 +23,13 @@ import tempfile
 M2_MODULES = [
     "Basic Statistics",
     "Per base sequence quality",
+    "Per tile sequence quality",
     "Per sequence quality scores",
     "Per base sequence content",
+    "Per sequence GC content",
     "Per base N content",
     "Sequence Length Distribution",
+    "Adapter Content",
 ]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
