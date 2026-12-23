@@ -1,0 +1,93 @@
+-- rtqc — specs/Lib.antt（M2 一期模块的数学规约草稿）
+--
+-- 契约（.rt 里的 requires/ensures）通过 `specs.NAME` 引用本文件导出的定义。
+-- 约定：序列与质量在契约里都是 List ℕ ——
+--   序列元素 = 字节值：A=65  C=67  G=71  N=78  T=84（解析器已统一 uppercase）
+--   质量元素 = ASCII 字符值（Phred+33 时数值 q = 字符值 − 33）
+-- 全部定义与 FastQC v0.13.0 的语义对齐；出处见 docs/modules/NN-*.md 与 14-format-rules.md。
+--
+-- 草稿状态（M1 产物）：
+--   ✅ 下列定义已通过独立 antt check（standalone 项目挂载 antt/lib 的 std+native）。
+--   ⏳ M2 实现时继续补：位置分组函数 group（14 §3 makeLinearBaseGroups）、
+--      质量分位数 percentile（QualityCount 阶梯式，02 文档）、median-length（01）、
+--      double 语义（mean 等输出为 Java double，见 02/04/06 文档）——先用整数骨架，
+--      纯函数规约草稿定稿以对应模块文档为准。
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from native.List use length
+
+-- ───────────────────────── 碱基字符常数 ─────────────────────────
+abbrev pub A : ℕ
+A = 65
+abbrev pub C : ℕ
+C = 67
+abbrev pub G : ℕ
+G = 71
+abbrev pub N : ℕ
+N = 78
+abbrev pub T : ℕ
+T = 84
+
+-- ───────────────────────── 01 Basic Statistics ─────────────────────────
+
+-- 字符 b 在列表中的出现次数
+abbrev pub count : (b : ℕ) → List ℕ → ℕ
+count b [] = 0
+count b (x ∷ xs) = cond (eqb x b) (suc (count b xs)) (count b xs)
+
+abbrev pub count-a : List ℕ → ℕ
+count-a xs = count A xs
+abbrev pub count-c : List ℕ → ℕ
+count-c xs = count C xs
+abbrev pub count-g : List ℕ → ℕ
+count-g xs = count G xs
+abbrev pub count-t : List ℕ → ℕ
+count-t xs = count T xs
+abbrev pub count-n : List ℕ → ℕ
+count-n xs = count N xs
+
+-- 总长度
+abbrev pub seq-len : List ℕ → ℕ
+seq-len xs = length xs
+
+-- GC 碱基数（G+C）
+abbrev pub gc-count : List ℕ → ℕ
+gc-count xs = count-g xs + count-c xs
+
+-- FastQC BasicStats 的 %GC：((g+c)*100)/(a+t+g+c)，整数除法截断；分母 0 → 0
+abbrev pub gc-percent : List ℕ → ℕ
+gc-percent xs = cond (eqb (count-a xs + count-t xs + count-g xs + count-c xs) zero) zero
+                     (((count-g xs + count-c xs) * 100) / (count-a xs + count-t xs + count-g xs + count-c xs))
+
+-- 07 Per base N content 的 N 占比：100*n/len（原版：非 N 的一切字符都算 notN，故分母=字符总数）
+abbrev pub n-percent : List ℕ → ℕ
+n-percent xs = cond (eqb (length xs) zero) zero ((count-n xs * 100) / length xs)
+
+-- ───────────────────────── 05 Per base sequence content ─────────────────────────
+
+-- 碱基 b 的百分比（分母 = A+T+G+C，N 不进分母；整数除法截断）
+abbrev pub base-percent : (b : ℕ) → List ℕ → ℕ
+base-percent b xs =
+  let total = count-a xs + count-t xs + count-g xs + count-c xs in
+  cond (eqb total zero) zero ((count b xs * 100) / total)
+
+-- ───────────────────────── 02 / 04 质量统计 ─────────────────────────
+
+-- 质量字符求和（减去编码 offset，如 Phred+33 的 33）：Σ (c − offset)
+abbrev pub qual-sum : (offset : ℕ) → List ℕ → ℕ
+qual-sum offset [] = 0
+qual-sum offset (c ∷ cs) = (c - offset) + qual-sum offset cs
+
+-- 整条 read 的平均质量（草稿口径：整数除法截断；输出是 double，最终 double 语义在 02/04 实现时细化）
+abbrev pub qual-mean : (offset : ℕ) → List ℕ → ℕ
+qual-mean offset xs = cond (eqb (length xs) zero) zero ((qual-sum offset xs) / length xs)
+
+-- ───────────────────────── 08 Sequence Length Distribution ─────────────────────────
+
+-- 长度为 n 的 read 条数（序列列表 = 每条 read 的 seq）
+abbrev pub count-len : (n : ℕ) → List (List ℕ) → ℕ
+count-len n [] = 0
+count-len n (s ∷ ss) = cond (eqb (length s) n) (suc (count-len n ss)) (count-len n ss)

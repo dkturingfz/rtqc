@@ -5,3 +5,7 @@ bazel-*
 # Editors / OS
 .DS_Store
 *.swp
+
+# Bazel module lock (mirrors rattle/tests/outside/.gitignore)
+/MODULE.bazel.lock
+/user.bazelrc

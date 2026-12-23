@@ -1,0 +1,11 @@
+# rtqc — FastQC-compatible sequencing QC tool written in Rattle.
+#
+# This package is the binary crate `rtqc`: src/main.rt is its root, specs/ its AnTT
+# definitions, proofs/ its proofs. See docs/DESIGN.md §6 (项目结构).
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "rtqc",
+    deps = ["@rattle//library/std"],
+)

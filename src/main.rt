@@ -1,0 +1,12 @@
+// rtqc — FastQC-compatible sequencing QC tool written in Rattle, verified end-to-end.
+//
+// M2 (一期) 将在此填写：#[unconfined] 的 main 薄壳（参数、开文件），调 run() 完成
+// parser → 各模块 fold → 渲染 fastqc_data.txt / summary.txt。
+// 计划中的模块划分（见 docs/DESIGN.md §6）：
+//   src/parser/fastq.rt   解析状态机（4 行制，uppercase，编码 offset 判定）
+//   src/modules/*.rt      各模块 fold + 判定
+//   src/render/*.rt       文本输出（格式对齐 FastQC v0.13.0）
+
+#![targets("x86_64-linux")]
+
+fn main() {}
