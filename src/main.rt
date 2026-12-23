@@ -27,7 +27,7 @@ mod data;
 const QUAL_MAX: usize = 150;
 const OFFSET: usize = 33; // Sanger / Illumina 1.9
 
-const BASE_CODE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const BASE_CODE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 // ───────────────────────── 数字格式（对齐 Java Double.toString） ─────────────────────────
 
@@ -278,7 +278,9 @@ struct Stats {
     cg: u64,
     ct: u64,
     lowest_char: usize,
-    qual_hist: Vec<Vec<u64>>, // [pos][char code]
+    qual_flat: Vec<u64>,      // [pos * QUAL_MAX + char]
+    qual_positions: usize,
+    qual_hist: Vec<Vec<u64>>, // materialized for module 02
     avg_qual: Vec<u64>,       // [raw average char code]
     pos_base: Vec<[u64; 6]>,
     len_counts: Vec<u64>, // [length]
@@ -332,6 +334,8 @@ fn new_stats() -> Stats {
         cg: 0,
         ct: 0,
         lowest_char: 1000,
+        qual_flat: Vec::new(),
+        qual_positions: 0,
         qual_hist: Vec::new(),
         avg_qual: vec![0u64; QUAL_MAX],
         pos_base: Vec::new(),
@@ -427,8 +431,8 @@ fn add_gc_record(st: &mut Stats, seq: &[u8], gc_full: u64, cc_full: u64) {
         gc = (gc_full + cc_full) as usize;
     } else {
         for i in 0..glen {
-            let b = seq[i];
-            if b == b'G' || b == b'C' {
+            let code = BASE_CODE[seq[i] as usize];
+            if code == 2 || code == 3 {
                 gc += 1;
             }
         }
@@ -506,23 +510,15 @@ fn add_adapter_record(st: &mut Stats, seq: &[u8]) {
             let c = seq[i] as usize;
             s1 = ((s1 << 1) | ones1) & st.adapter_mask1[c];
             s2 = ((s2 << 1) | ones2) & st.adapter_mask2[c];
-            if (s1 & hits1) != 0 {
-                for a in 0..4 {
-                    if a < na && found[a] < 0 && (s1 & (1u64 << (16 * a + 11))) != 0 {
-                        found[a] = (i as i64) - 11;
-                        if remaining > 0 {
-                            remaining -= 1;
-                        }
-                    }
-                }
-            }
-            if (s2 & hits2) != 0 {
-                for a in 0..4 {
-                    let ai = a + 4;
-                    if ai < na && found[ai] < 0 && (s2 & (1u64 << (16 * a + 11))) != 0 {
-                        found[ai] = (i as i64) - 11;
-                        if remaining > 0 {
-                            remaining -= 1;
+            if ((s1 & hits1) | (s2 & hits2)) != 0 {
+                for a in 0..na {
+                    if found[a] < 0 {
+                        let (v, lane) = if a < 4 { (s1, a) } else { (s2, a - 4) };
+                        if (v & (1u64 << (16 * lane + 11))) != 0 {
+                            found[a] = (i as i64) - 11;
+                            if remaining > 0 {
+                                remaining -= 1;
+                            }
                         }
                     }
                 }
@@ -947,10 +943,27 @@ fn jfloat(x: f32) -> String {
 
 // ───────────────────────── 09/10 Duplication & Overrepresented ─────────────────────────
 
-fn bytes_hash32(b: &[u8]) -> u64 {
+fn bytes_hash32_java(b: &[u8]) -> u64 {
     let mut h: u64 = 0;
     for i in 0..b.len() {
         h = (h * 31 + (b[i] as u64)) & 0xffffffff;
+    }
+    h
+}
+
+fn bytes_hash32_fast(b: &[u8]) -> u64 {
+    let mut h: u64 = 0;
+    let n = b.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let w = load_u64(b, i);
+        h = (h * 31 + (w & 0xffffffff)) & 0xffffffff;
+        h = (h * 31 + (w >> 32)) & 0xffffffff;
+        i += 8;
+    }
+    while i < n {
+        h = (h * 31 + (b[i] as u64)) & 0xffffffff;
+        i += 1;
     }
     h
 }
@@ -990,7 +1003,7 @@ fn add_dup_record(st: &mut Stats, seq: &[u8], dup_len: usize) {
         take = seq.len();
     }
     let key_slice = &seq[0..take];
-    let h = (bytes_hash32(key_slice) as usize) & 262143;
+    let h = (bytes_hash32_fast(key_slice) as usize) & 262143;
     let mut cur = st.dup_heads[h];
     let mut found: i64 = -1;
     while cur >= 0 {
@@ -1043,7 +1056,7 @@ fn seq_hashmap_order(data: &Vec<u8>, offs: &Vec<usize>, lens: &Vec<usize>) -> Ve
     for i in 0..n {
         let o = offs[i];
         let l = lens[i];
-        let h = bytes_hash32(&data[o..o + l]);
+        let h = bytes_hash32_java(&data[o..o + l]);
         let spread = h ^ (h >> 16);
         let b = (spread as usize) & (cap - 1);
         buckets[i] = b;
@@ -1583,25 +1596,6 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
         return;
     }
 
-    let mut sum: usize = 0;
-    if qual_len > 0 && st.qual_hist.len() < qual_len {
-        while st.qual_hist.len() < qual_len {
-            st.qual_hist.push(vec![0u64; QUAL_MAX]);
-        }
-    }
-    for i in 0..qual_len {
-        let ch = qual[i] as usize;
-        if ch < st.lowest_char {
-            st.lowest_char = ch;
-        }
-        st.qual_hist[i][ch] += 1;
-        sum += ch;
-    }
-    if qual_len > 0 {
-        let avg = sum / qual_len;
-        st.avg_qual[avg] += 1;
-    }
-
     if st.len_counts.len() <= seq_len {
         st.len_counts.resize(seq_len + 1, 0);
     }
@@ -1613,10 +1607,57 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
         }
     }
     let mut bc: [u64; 6] = [0, 0, 0, 0, 0, 0];
-    for i in 0..seq_len {
-        let code = BASE_CODE[seq[i] as usize] as usize;
-        bc[code] += 1;
-        st.pos_base[i][code] += 1;
+    let mut sum: usize = 0;
+    if qual_len == seq_len && qual_len > 0 {
+        if st.qual_positions < qual_len {
+            st.qual_positions = qual_len;
+        }
+        let need = qual_len * QUAL_MAX;
+        if st.qual_flat.len() < need {
+            st.qual_flat.resize(need, 0);
+        }
+        let mut off = 0usize;
+        for i in 0..seq_len {
+            let code = BASE_CODE[seq[i] as usize] as usize;
+            bc[code] += 1;
+            st.pos_base[i][code] += 1;
+            let ch = qual[i] as usize;
+            if ch < st.lowest_char {
+                st.lowest_char = ch;
+            }
+            st.qual_flat[off + ch] += 1;
+            off += QUAL_MAX;
+            sum += ch;
+        }
+        let avg = sum / seq_len;
+        st.avg_qual[avg] += 1;
+    } else {
+        if qual_len > 0 {
+            if st.qual_positions < qual_len {
+                st.qual_positions = qual_len;
+            }
+            let need = qual_len * QUAL_MAX;
+            if st.qual_flat.len() < need {
+                st.qual_flat.resize(need, 0);
+            }
+            let mut off = 0usize;
+            for i in 0..qual_len {
+                let ch = qual[i] as usize;
+                if ch < st.lowest_char {
+                    st.lowest_char = ch;
+                }
+                st.qual_flat[off + ch] += 1;
+                off += QUAL_MAX;
+                sum += ch;
+            }
+            let avg = sum / qual_len;
+            st.avg_qual[avg] += 1;
+        }
+        for i in 0..seq_len {
+            let code = BASE_CODE[seq[i] as usize] as usize;
+            bc[code] += 1;
+            st.pos_base[i][code] += 1;
+        }
     }
     st.ca += bc[1];
     st.cc += bc[2];
@@ -1681,13 +1722,23 @@ fn new_stats_with_adapters(adapters: &Vec<(String, Vec<u8>)>) -> Stats {
             for a in 0..st.adapter_seqs.len() {
                 if a < 4 {
                     for p in 0..12 {
-                        let c = st.adapter_seqs[a][p] as usize;
-                        m1[c] |= 1u64 << (16 * a + p);
+                        let b = st.adapter_seqs[a][p];
+                        let c = b as usize;
+                        let bit = 1u64 << (16 * a + p);
+                        m1[c] |= bit;
+                        if b >= b'A' && b <= b'Z' {
+                            m1[(b + 32) as usize] |= bit;
+                        }
                     }
                 } else {
                     for p in 0..12 {
-                        let c = st.adapter_seqs[a][p] as usize;
-                        m2[c] |= 1u64 << (16 * (a - 4) + p);
+                        let b = st.adapter_seqs[a][p];
+                        let c = b as usize;
+                        let bit = 1u64 << (16 * (a - 4) + p);
+                        m2[c] |= bit;
+                        if b >= b'A' && b <= b'Z' {
+                            m2[(b + 32) as usize] |= bit;
+                        }
                     }
                 }
             }
@@ -1701,15 +1752,71 @@ fn new_stats_with_adapters(adapters: &Vec<(String, Vec<u8>)>) -> Stats {
 
 /// 解析 FASTQ（严格 4 行制；记录之间空行跳过；seq 统一 uppercase）。
 /// 错误消息对齐 FastQC v0.13.0 的 FastQFile（行号为 1-based 的文件行号）。
+fn load_u64(data: &[u8], i: usize) -> u64 {
+    (data[i] as u64)
+        | ((data[i + 1] as u64) << 8)
+        | ((data[i + 2] as u64) << 16)
+        | ((data[i + 3] as u64) << 24)
+        | ((data[i + 4] as u64) << 32)
+        | ((data[i + 5] as u64) << 40)
+        | ((data[i + 6] as u64) << 48)
+        | ((data[i + 7] as u64) << 56)
+}
+
+fn find_newline(data: &[u8], start: usize) -> usize {
+    let n = data.len();
+    let mut i = start;
+    while i + 8 <= n {
+        let w = load_u64(data, i);
+        let x = w ^ 0x0a0a0a0a0a0a0a0au64;
+        let m = x.wrapping_sub(0x0101010101010101u64) & (!x) & 0x8080808080808080u64;
+        if m != 0 {
+            return i + ((m.trailing_zeros() as usize) / 8);
+        }
+        i += 8;
+    }
+    while i < n && data[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn uppercase_prefix(data: &mut [u8], start: usize, end: usize) {
+    let mut i = start;
+    let mut lower = false;
+    while i + 8 <= end {
+        let w = load_u64(data, i);
+        if (w & 0x2020202020202020u64) != 0 {
+            lower = true;
+            break;
+        }
+        i += 8;
+    }
+    if !lower {
+        while i < end {
+            if (data[i] & 0x20) != 0 {
+                lower = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if lower {
+        for j in start..end {
+            let b = data[j];
+            if b >= b'a' && b <= b'z' {
+                data[j] = b - 32;
+            }
+        }
+    }
+}
+
 fn next_line_bounds(data: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
     if *pos >= data.len() {
         return None;
     }
     let start = *pos;
-    let mut j = start;
-    while j < data.len() && data[j] != b'\n' {
-        j += 1;
-    }
+    let j = find_newline(data, start);
     let mut end = j;
     if end > start && data[end - 1] == b'\r' {
         end -= 1;
@@ -1753,12 +1860,19 @@ fn parse_into(st: &mut Stats, data: &mut [u8], kmers_on: bool, dup_len: usize, c
                 x
             }
         };
-        for i in ss..se {
-            let b = data[i];
-            if b >= b'a' && b <= b'z' {
-                data[i] = b - 32;
+        let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
+        if st.adapter_bp {
+            if dup_len > up_len {
+                up_len = dup_len;
+            }
+            if kmers_on && up_len < 500 {
+                up_len = 500;
+            }
+            if up_len > se - ss {
+                up_len = se - ss;
             }
         }
+        uppercase_prefix(data, ss, ss + up_len);
         let (ms, me) = match next_line_bounds(data, &mut pos) {
             None => return Err(String::from(TRUNC_MSG)),
             Some(x) => {
@@ -1783,6 +1897,163 @@ fn parse_into(st: &mut Stats, data: &mut [u8], kmers_on: bool, dup_len: usize, c
         }
         add_record_seq(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered);
     }
+}
+
+fn parse_stream_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(5);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    for _ in 0..6 {
+        let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
+    }
+    let reader = std::thread::spawn(move || {
+        let mut f = file;
+        loop {
+            let mut buf = match free_rx.recv() {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            match f.read(buf.as_mut_slice()) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send((buf, n)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut buffer: Vec<u8> = prefix;
+    let mut pos = 0usize;
+    let mut eof = false;
+    let mut line_no: u64 = 0;
+    let mut state: u8 = 0;
+    let mut hstart = 0usize;
+    let mut hend = 0usize;
+    let mut ss = 0usize;
+    let mut se = 0usize;
+    let mut res: Result<(), String> = Ok(());
+    let mut failed = false;
+    loop {
+        loop {
+            if pos >= buffer.len() {
+                if eof {
+                    if state == 0 {
+                        break;
+                    } else {
+                        res = Err(String::from(TRUNC_MSG));
+                        failed = true;
+                        break;
+                    }
+                }
+                break;
+            }
+            let start = pos;
+            let j = find_newline(buffer.as_slice(), start);
+            if j >= buffer.len() && !eof {
+                break;
+            }
+            let mut end = j;
+            if end > start && buffer[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let next_pos = if j < buffer.len() { j + 1 } else { buffer.len() };
+            if state == 0 {
+                line_no += 1;
+                if end == start {
+                    pos = next_pos;
+                    continue;
+                }
+                if buffer[start] != b'@' {
+                    res = Err(format!("ID line didn't start with '@' at line {}", line_no));
+                    failed = true;
+                    break;
+                }
+                hstart = start;
+                hend = end;
+                pos = next_pos;
+                state = 1;
+            } else if state == 1 {
+                line_no += 1;
+                ss = start;
+                se = end;
+                pos = next_pos;
+                state = 2;
+            } else if state == 2 {
+                line_no += 1;
+                if end == start || buffer[start] != b'+' {
+                    let mid_s = String::from_utf8(buffer[start..end].to_vec()).unwrap_or(String::new());
+                    res = Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, line_no));
+                    failed = true;
+                    break;
+                }
+                pos = next_pos;
+                state = 3;
+            } else {
+                line_no += 1;
+                let qs = start;
+                let qe = end;
+                pos = next_pos;
+                state = 0;
+                let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
+                if st.adapter_bp {
+                    if dup_len > up_len {
+                        up_len = dup_len;
+                    }
+                    if kmers_on && up_len < 500 {
+                        up_len = 500;
+                    }
+                    if up_len > se - ss {
+                        up_len = se - ss;
+                    }
+                }
+                uppercase_prefix(buffer.as_mut_slice(), ss, ss + up_len);
+                let mut filtered = false;
+                if casava_filter && find_subslice(&buffer[hstart..hend], b":Y:").is_some() {
+                    filtered = true;
+                }
+                add_record_seq(st, &buffer[hstart..hend], &buffer[ss..se], &buffer[qs..qe], kmers_on, dup_len, filtered);
+            }
+        }
+        if failed {
+            let _ = reader.join();
+            return res;
+        }
+        if eof && state == 0 && pos >= buffer.len() {
+            break;
+        }
+        let keep_from = if state == 0 { pos } else { hstart };
+        if keep_from > 0 && keep_from <= buffer.len() {
+            let mut nb: Vec<u8> = Vec::new();
+            nb.extend_from_slice(&buffer[keep_from..]);
+            buffer = nb;
+            if state != 0 {
+                hstart -= keep_from;
+                hend -= keep_from;
+            }
+            if state >= 2 {
+                ss -= keep_from;
+                se -= keep_from;
+            }
+            pos -= keep_from;
+        }
+        if eof {
+            continue;
+        }
+        match rx.recv() {
+            Ok(pair) => {
+                let chunk = pair.0;
+                let n = pair.1;
+                buffer.extend_from_slice(&chunk[0..n]);
+                let _ = free_tx.send(chunk);
+            }
+            Err(_) => {
+                eof = true;
+            }
+        }
+    }
+    let _ = reader.join();
+    Ok(())
 }
 
 // ───────────────────────── 各模块计算与渲染 ─────────────────────────
@@ -2853,58 +3124,121 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
     let casava_filter = opts.casava && !opts.nofilter;
     for fi in 0..files.len() {
         let path = files[fi].as_str();
-        let data: Vec<u8>;
         if is_stdin && fi == 0 {
-            let mut buf: Vec<u8> = Vec::new();
+            let mut data: Vec<u8> = Vec::new();
             let mut input = io::stdin();
-            match input.read_to_end(&mut buf) {
-                Ok(_) => {
-                    data = buf;
-                }
+            match input.read_to_end(&mut data) {
+                Ok(_) => {}
                 Err(_) => {
                     eprintln!("Failed to process file stdin");
                     return 1;
                 }
             }
+            let magic_gz = data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b;
+            let mut decoded: Vec<u8>;
+            if ends_with_gz(path) || magic_gz {
+                let h = std::thread::spawn(move || decompress_gzip(data.as_slice()));
+                match h.join() {
+                    Ok(Some(d)) => {
+                        decoded = d;
+                    }
+                    _ => {
+                        eprintln!("Failed to process file {}", display_name);
+                        return 1;
+                    }
+                }
+            } else {
+                decoded = data;
+            }
+            match parse_into(&mut st, decoded.as_mut_slice(), opts.kmers, opts.dup_length, casava_filter) {
+                Ok(_) => {}
+                Err(msg) => {
+                    eprintln!("Failed to process file {}", display_name);
+                    eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
+                    return 1;
+                }
+            }
         } else {
-            match fs::read(path) {
-                Ok(d) => {
-                    data = d;
+            let mut f = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(_) => {
+                    eprintln!("[ERROR] File {} doesn't exist", path);
+                    return 1;
+                }
+            };
+            let pdisplay = display_name_of(path);
+            let mut magic: [u8; 2] = [0u8, 0u8];
+            let mut n_magic = 0usize;
+            match f.read(magic.as_mut_slice()) {
+                Ok(n) => {
+                    n_magic = n;
                 }
                 Err(_) => {
                     eprintln!("[ERROR] File {} doesn't exist", path);
                     return 1;
                 }
             }
-        }
-        let pdisplay = display_name_of(path);
-        let magic_gz = data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b;
-        let mut decoded: Vec<u8>;
-        if ends_with_gz(path) || ends_with_gz(pdisplay.as_str()) || magic_gz {
-            // Independent gzip decompression thread (M5): the decoder runs on its own thread.
-            let h = std::thread::spawn(move || decompress_gzip(data.as_slice()));
-            match h.join() {
-                Ok(Some(d)) => {
-                    decoded = d;
+            let magic_gz = n_magic == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
+            if ends_with_gz(path) || ends_with_gz(pdisplay.as_str()) || magic_gz {
+                let mut data: Vec<u8> = Vec::new();
+                for i in 0..n_magic {
+                    data.push(magic[i]);
                 }
-                _ => {
-                    eprintln!("Failed to process file {}", display_name);
-                    return 1;
+                match f.read_to_end(&mut data) {
+                    Ok(_) => {}
+                    Err(_) => {
+                        eprintln!("Failed to process file {}", display_name);
+                        return 1;
+                    }
                 }
-            }
-        } else {
-            decoded = data;
-        }
-        match parse_into(&mut st, decoded.as_mut_slice(), opts.kmers, opts.dup_length, casava_filter) {
-            Ok(_) => {}
-            Err(msg) => {
-                eprintln!("Failed to process file {}", display_name);
-                eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
-                return 1;
+                let h = std::thread::spawn(move || decompress_gzip(data.as_slice()));
+                let mut decoded: Vec<u8>;
+                match h.join() {
+                    Ok(Some(d)) => {
+                        decoded = d;
+                    }
+                    _ => {
+                        eprintln!("Failed to process file {}", display_name);
+                        return 1;
+                    }
+                }
+                match parse_into(&mut st, decoded.as_mut_slice(), opts.kmers, opts.dup_length, casava_filter) {
+                    Ok(_) => {}
+                    Err(msg) => {
+                        eprintln!("Failed to process file {}", display_name);
+                        eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
+                        return 1;
+                    }
+                }
+            } else {
+                let mut prefix: Vec<u8> = Vec::new();
+                for i in 0..n_magic {
+                    prefix.push(magic[i]);
+                }
+                match parse_stream_file(&mut st, f, prefix, opts.kmers, opts.dup_length, casava_filter) {
+                    Ok(_) => {}
+                    Err(msg) => {
+                        eprintln!("Failed to process file {}", display_name);
+                        eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
+                        return 1;
+                    }
+                }
             }
         }
     }
 
+    if st.qual_positions > 0 {
+        let mut hist: Vec<Vec<u64>> = Vec::new();
+        for i in 0..st.qual_positions {
+            let base = i * QUAL_MAX;
+            let mut row = vec![0u64; QUAL_MAX];
+            for ch in 0..QUAL_MAX {
+                row[ch] = st.qual_flat[base + ch];
+            }
+            hist.push(row);
+        }
+        st.qual_hist = hist;
+    }
     let stem = fastqc_stem(display_name);
 
     // encoding / offset (PhredEncoding.getFastQEncodingOffset)
