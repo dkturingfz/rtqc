@@ -129,9 +129,12 @@ def main():
     ok_all = True
     fq_dir = os.path.join(HERE, "fastq")
     for name in sorted(os.listdir(fq_dir)):
-        if not name.endswith(".fastq"):
+        if name.endswith(".fastq"):
+            stem = name[:-len(".fastq")]
+        elif name.endswith(".fastq.gz"):
+            stem = name[:-len(".fastq.gz")]
+        else:
             continue
-        stem = name.rsplit(".", 1)[0]
         golden = os.path.join(HERE, "golden", stem + "_fastqc")
         ok = run_case(binpath, os.path.join(fq_dir, name), golden, args.verbose)
         print(("PASS " if ok else "FAIL ") + name)

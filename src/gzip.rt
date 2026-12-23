@@ -1,0 +1,706 @@
+// Streaming gzip/DEFLATE decoder for rtqc (Rust dialect, bounded memory).
+//
+// Reads a gzip file through a 64 KiB input buffer and emits decompressed chunks
+// (about 1 MiB) through a bounded channel, so FASTQ parsing overlaps decoding
+// and memory stays bounded for arbitrarily large .gz inputs. Supports multi-member
+// gzip, stored/fixed/dynamic DEFLATE blocks, and verifies per-member CRC32 + ISIZE.
+
+#![dialect(Rust)]
+
+use std::fs;
+use std::io::Read;
+
+const CHUNK: usize = 1024 * 1024;
+const WINDOW: usize = 32768;
+
+#[inline(always)]
+fn load_u32_le(data: &[u8], i: usize) -> u32 {
+    (data[i] as u32)
+        | ((data[i + 1] as u32) << 8)
+        | ((data[i + 2] as u32) << 16)
+        | ((data[i + 3] as u32) << 24)
+}
+
+struct BitReader {
+    file: fs::File,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
+    io_err: bool,
+    bitbuf: u64,
+    bitcnt: u32,
+}
+
+impl BitReader {
+    fn new(file: fs::File, initial: Vec<u8>) -> BitReader {
+        let mut buf = vec![0u8; 65536];
+        let mut k = 0usize;
+        while k < initial.len() && k < buf.len() {
+            buf[k] = initial[k];
+            k += 1;
+        }
+        BitReader {
+            file: file,
+            buf: buf,
+            pos: 0,
+            len: k,
+            eof: false,
+            io_err: false,
+            bitbuf: 0,
+            bitcnt: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn ensure_bits(&mut self, n: u32) -> bool {
+        while self.bitcnt < n {
+            // Fast path: load 4 buffered bytes at once (bitcnt < 16 here, so
+            // 32 added bits fit comfortably in the 64-bit accumulator).
+            if self.pos + 4 <= self.len {
+                let w = load_u32_le(self.buf.as_slice(), self.pos) as u64;
+                self.bitbuf |= w << self.bitcnt;
+                self.bitcnt += 32;
+                self.pos += 4;
+                continue;
+            }
+            if self.pos >= self.len {
+                if self.eof {
+                    return false;
+                }
+                match self.file.read(self.buf.as_mut_slice()) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return false;
+                    }
+                    Ok(k) => {
+                        self.pos = 0;
+                        self.len = k;
+                        continue;
+                    }
+                    Err(_) => {
+                        self.io_err = true;
+                        self.eof = true;
+                        return false;
+                    }
+                }
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            self.bitbuf |= (b as u64) << self.bitcnt;
+            self.bitcnt += 8;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if !self.ensure_bits(n) {
+            return None;
+        }
+        let mask: u64 = (1u64 << n) - 1;
+        let v = (self.bitbuf & mask) as u32;
+        self.bitbuf >>= n;
+        self.bitcnt -= n;
+        Some(v)
+    }
+
+    #[inline(always)]
+    fn byte_opt(&mut self) -> Option<u8> {
+        match self.bits(8) {
+            Some(v) => Some(v as u8),
+            None => None,
+        }
+    }
+
+    #[inline(always)]
+    fn align(&mut self) {
+        let rem = self.bitcnt & 7;
+        if rem > 0 {
+            self.bitbuf >>= rem;
+            self.bitcnt -= rem;
+        }
+    }
+}
+
+struct Huff {
+    table: Vec<u16>,
+    max_bits: u32,
+    mask: u64,
+}
+
+fn build_huff(lengths: &[u8]) -> Result<Huff, String> {
+    let mut count = [0u32; 16];
+    let mut max_bits = 0usize;
+    let mut i = 0usize;
+    while i < lengths.len() {
+        let l = lengths[i] as usize;
+        if l > 15 {
+            return Err(String::from("deflate code longer than 15 bits"));
+        }
+        if l > 0 {
+            count[l] += 1;
+            if l > max_bits {
+                max_bits = l;
+            }
+        }
+        i += 1;
+    }
+    if max_bits == 0 {
+        return Ok(Huff { table: vec![0u16; 1], max_bits: 0, mask: 0 });
+    }
+    // Reject oversubscribed code length sets.
+    let mut left: i32 = 1;
+    let mut b = 1usize;
+    while b <= 15 {
+        left <<= 1;
+        left -= count[b] as i32;
+        if left < 0 {
+            return Err(String::from("oversubscribed deflate huffman tree"));
+        }
+        b += 1;
+    }
+    let mut next = [0u32; 16];
+    let mut code: u32 = 0;
+    let mut bits = 1usize;
+    while bits <= 15 {
+        code = (code + count[bits - 1]) << 1;
+        next[bits] = code;
+        bits += 1;
+    }
+    let size = 1usize << max_bits;
+    let mut table = vec![0u16; size];
+    let mut sym = 0usize;
+    while sym < lengths.len() {
+        let l = lengths[sym] as usize;
+        if l > 0 {
+            let c = next[l];
+            if c >= (1u32 << l) {
+                return Err(String::from("invalid deflate huffman code"));
+            }
+            next[l] += 1;
+            let mut rev = 0u32;
+            let mut k = 0usize;
+            while k < l {
+                rev = (rev << 1) | ((c >> k) & 1);
+                k += 1;
+            }
+            let step = 1usize << l;
+            let mut idx = rev as usize;
+            while idx < size {
+                table[idx] = ((l as u16) << 12) | (sym as u16);
+                idx += step;
+            }
+        }
+        sym += 1;
+    }
+    let mb = max_bits as u32;
+    Ok(Huff { table: table, max_bits: mb, mask: (1u64 << mb) - 1 })
+}
+
+#[inline(always)]
+fn decode_symbol(br: &mut BitReader, h: &Huff) -> Result<u16, String> {
+    if h.max_bits == 0 {
+        return Err(String::from("empty deflate huffman tree used"));
+    }
+    br.ensure_bits(h.max_bits);
+    let idx = (br.bitbuf & h.mask) as usize;
+    let entry = h.table[idx];
+    let len = (entry >> 12) as u32;
+    if len == 0 || len > br.bitcnt {
+        return Err(String::from("invalid deflate huffman code"));
+    }
+    br.bitbuf >>= len;
+    br.bitcnt -= len;
+    Ok(entry & 0x0fff)
+}
+
+struct GzDecoder {
+    out: Vec<u8>,
+    window: Vec<u8>,
+    flushed: u64,
+    crc: u32,
+    member_size: u32,
+    crc_table: Vec<u32>,
+}
+
+impl GzDecoder {
+    fn new() -> GzDecoder {
+        let mut table = vec![0u32; 8 * 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0usize;
+            while k < 8 {
+                if (c & 1) != 0 {
+                    c = 0xedb88320u32 ^ (c >> 1);
+                } else {
+                    c >>= 1;
+                }
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        let mut slice = 1usize;
+        while slice < 8 {
+            let mut j = 0usize;
+            while j < 256 {
+                let prev = table[(slice - 1) * 256 + j];
+                table[slice * 256 + j] = (prev >> 8) ^ table[(prev & 0xff) as usize];
+                j += 1;
+            }
+            slice += 1;
+        }
+        GzDecoder {
+            out: Vec::with_capacity(CHUNK),
+            window: vec![0u8; WINDOW],
+            flushed: 0,
+            crc: 0xffffffff,
+            member_size: 0,
+            crc_table: table,
+        }
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.out.push(b);
+    }
+
+    #[inline(always)]
+    fn copy_match(&mut self, dist: usize, len: usize) -> Result<(), String> {
+        let total0 = self.flushed + (self.out.len() as u64);
+        if dist == 0 || (dist as u64) > total0 {
+            return Err(String::from("invalid deflate distance"));
+        }
+        let olen0 = self.out.len();
+        if dist <= olen0 {
+            let mut i = 0usize;
+            while i < len {
+                let olen = self.out.len();
+                let b = self.out[olen - dist];
+                self.out.push(b);
+                i += 1;
+            }
+        } else {
+            let mut i = 0usize;
+            while i < len {
+                let olen = self.out.len();
+                let b: u8;
+                if dist <= olen {
+                    b = self.out[olen - dist];
+                } else {
+                    let total = self.flushed + (olen as u64);
+                    let p = ((total - (dist as u64)) & 32767) as usize;
+                    b = self.window[p];
+                }
+                self.out.push(b);
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, tx: &std::sync::mpsc::SyncSender<(Vec<u8>, usize)>) -> Result<(), String> {
+        let n = self.out.len();
+        if n == 0 {
+            return Ok(());
+        }
+        // Bulk CRC32 (slice-by-8) over the chunk.
+        let mut crc = self.crc;
+        let mut ci = 0usize;
+        {
+            let out = self.out.as_slice();
+            let tbl = self.crc_table.as_slice();
+            while ci + 8 <= n {
+                let c = crc ^ load_u32_le(out, ci);
+                crc = tbl[7 * 256 + ((c & 0xff) as usize)]
+                    ^ tbl[6 * 256 + (((c >> 8) & 0xff) as usize)]
+                    ^ tbl[5 * 256 + (((c >> 16) & 0xff) as usize)]
+                    ^ tbl[4 * 256 + (((c >> 24) & 0xff) as usize)]
+                    ^ tbl[3 * 256 + (out[ci + 4] as usize)]
+                    ^ tbl[2 * 256 + (out[ci + 5] as usize)]
+                    ^ tbl[1 * 256 + (out[ci + 6] as usize)]
+                    ^ tbl[out[ci + 7] as usize];
+                ci += 8;
+            }
+            while ci < n {
+                crc = tbl[((crc ^ (out[ci] as u32)) & 0xff) as usize] ^ (crc >> 8);
+                ci += 1;
+            }
+        }
+        self.crc = crc;
+        self.member_size = self.member_size.wrapping_add(n as u32);
+        let keep = if n > WINDOW { WINDOW } else { n };
+        let start = n - keep;
+        let mut i = start;
+        while i < n {
+            let p = ((self.flushed + (i as u64)) & 32767) as usize;
+            self.window[p] = self.out[i];
+            i += 1;
+        }
+        self.flushed += n as u64;
+        let chunk = std::mem::take(&mut self.out);
+        self.out = Vec::with_capacity(CHUNK);
+        if tx.send((chunk, n)).is_err() {
+            return Err(String::from("gzip output consumer closed"));
+        }
+        Ok(())
+    }
+}
+
+const LEN_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+const LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13,
+];
+
+fn fixed_tables() -> Result<(Huff, Huff), String> {
+    let mut lit = [0u8; 288];
+    let mut i = 0usize;
+    while i < 144 {
+        lit[i] = 8;
+        i += 1;
+    }
+    while i < 256 {
+        lit[i] = 9;
+        i += 1;
+    }
+    while i < 280 {
+        lit[i] = 7;
+        i += 1;
+    }
+    while i < 288 {
+        lit[i] = 8;
+        i += 1;
+    }
+    let dist = [5u8; 32];
+    Ok((build_huff(&lit)?, build_huff(&dist)?))
+}
+
+fn dynamic_tables(br: &mut BitReader) -> Result<(Huff, Huff), String> {
+    let hlit = match br.bits(5) {
+        Some(v) => (v as usize) + 257,
+        None => return Err(String::from("truncated dynamic deflate header")),
+    };
+    let hdist = match br.bits(5) {
+        Some(v) => (v as usize) + 1,
+        None => return Err(String::from("truncated dynamic deflate header")),
+    };
+    let hclen = match br.bits(4) {
+        Some(v) => (v as usize) + 4,
+        None => return Err(String::from("truncated dynamic deflate header")),
+    };
+    if hlit > 286 || hdist > 32 {
+        return Err(String::from("invalid dynamic deflate table sizes"));
+    }
+    let order: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut cl = [0u8; 19];
+    let mut i = 0usize;
+    while i < hclen {
+        match br.bits(3) {
+            Some(v) => cl[order[i]] = v as u8,
+            None => return Err(String::from("truncated code length table")),
+        }
+        i += 1;
+    }
+    let clh = build_huff(&cl)?;
+    let total = hlit + hdist;
+    let mut lens = vec![0u8; total];
+    let mut idx = 0usize;
+    while idx < total {
+        let sym = decode_symbol(br, &clh)? as usize;
+        if sym < 16 {
+            lens[idx] = sym as u8;
+            idx += 1;
+        } else if sym == 16 {
+            if idx == 0 {
+                return Err(String::from("repeat code with no previous length"));
+            }
+            let rep = match br.bits(2) {
+                Some(v) => (v as usize) + 3,
+                None => return Err(String::from("truncated code length repeat")),
+            };
+            if idx + rep > total {
+                return Err(String::from("code length repeat overflows table"));
+            }
+            let prev = lens[idx - 1];
+            let mut k = 0usize;
+            while k < rep {
+                lens[idx] = prev;
+                idx += 1;
+                k += 1;
+            }
+        } else if sym == 17 {
+            let rep = match br.bits(3) {
+                Some(v) => (v as usize) + 3,
+                None => return Err(String::from("truncated code length repeat")),
+            };
+            if idx + rep > total {
+                return Err(String::from("code length repeat overflows table"));
+            }
+            let mut k = 0usize;
+            while k < rep {
+                lens[idx] = 0;
+                idx += 1;
+                k += 1;
+            }
+        } else if sym == 18 {
+            let rep = match br.bits(7) {
+                Some(v) => (v as usize) + 11,
+                None => return Err(String::from("truncated code length repeat")),
+            };
+            if idx + rep > total {
+                return Err(String::from("code length repeat overflows table"));
+            }
+            let mut k = 0usize;
+            while k < rep {
+                lens[idx] = 0;
+                idx += 1;
+                k += 1;
+            }
+        } else {
+            return Err(String::from("invalid code length symbol"));
+        }
+    }
+    let lit = build_huff(&lens[0..hlit])?;
+    let dist = build_huff(&lens[hlit..total])?;
+    Ok((lit, dist))
+}
+
+fn inflate_blocks(
+    dec: &mut GzDecoder,
+    br: &mut BitReader,
+    tx: &std::sync::mpsc::SyncSender<(Vec<u8>, usize)>,
+) -> Result<(), String> {
+    loop {
+        let bfinal = match br.bits(1) {
+            Some(v) => v,
+            None => return Err(String::from("truncated deflate block header")),
+        };
+        let btype = match br.bits(2) {
+            Some(v) => v,
+            None => return Err(String::from("truncated deflate block header")),
+        };
+        if btype == 0 {
+            br.align();
+            let len = match br.bits(16) {
+                Some(v) => v as usize,
+                None => return Err(String::from("truncated stored block")),
+            };
+            let nlen = match br.bits(16) {
+                Some(v) => v as usize,
+                None => return Err(String::from("truncated stored block")),
+            };
+            if (len ^ nlen) != 0xffff {
+                return Err(String::from("stored block length check failed"));
+            }
+            let mut i = 0usize;
+            while i < len {
+                let b = match br.byte_opt() {
+                    Some(v) => v,
+                    None => return Err(String::from("truncated stored block data")),
+                };
+                dec.push_byte(b);
+                i += 1;
+                if dec.out.len() >= CHUNK {
+                    dec.flush(tx)?;
+                }
+            }
+        } else if btype == 1 || btype == 2 {
+            let (lit, dist): (Huff, Huff);
+            if btype == 1 {
+                let pair = fixed_tables()?;
+                lit = pair.0;
+                dist = pair.1;
+            } else {
+                let pair = dynamic_tables(br)?;
+                lit = pair.0;
+                dist = pair.1;
+            }
+            loop {
+                let sym = decode_symbol(br, &lit)? as usize;
+                if sym < 256 {
+                    dec.out.push(sym as u8);
+                } else if sym == 256 {
+                    break;
+                } else if sym <= 285 {
+                    let li = sym - 257;
+                    let extra = match br.bits(LEN_EXTRA[li]) {
+                        Some(v) => v as usize,
+                        None => return Err(String::from("truncated match length")),
+                    };
+                    let length = LEN_BASE[li] + extra;
+                    let dsym = decode_symbol(br, &dist)? as usize;
+                    if dsym > 29 {
+                        return Err(String::from("invalid deflate distance symbol"));
+                    }
+                    let dextra = match br.bits(DIST_EXTRA[dsym]) {
+                        Some(v) => v as usize,
+                        None => return Err(String::from("truncated match distance")),
+                    };
+                    let distance = DIST_BASE[dsym] + dextra;
+                    dec.copy_match(distance, length)?;
+                } else {
+                    return Err(String::from("invalid deflate length symbol"));
+                }
+                if dec.out.len() >= CHUNK {
+                    dec.flush(tx)?;
+                }
+            }
+        } else {
+            return Err(String::from("invalid deflate block type"));
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Reads one gzip member header. Returns false on clean EOF at a member boundary.
+fn read_header(br: &mut BitReader) -> Result<bool, String> {
+    let b0 = match br.byte_opt() {
+        Some(v) => v,
+        None => {
+            if br.io_err {
+                return Err(String::from("I/O error reading gzip input"));
+            }
+            return Ok(false);
+        }
+    };
+    let b1 = match br.byte_opt() {
+        Some(v) => v,
+        None => return Err(String::from("truncated gzip header")),
+    };
+    let b2 = match br.byte_opt() {
+        Some(v) => v,
+        None => return Err(String::from("truncated gzip header")),
+    };
+    if b0 != 0x1f || b1 != 0x8b || b2 != 8 {
+        return Err(String::from("not a gzip stream"));
+    }
+    let flg = match br.byte_opt() {
+        Some(v) => v,
+        None => return Err(String::from("truncated gzip header")),
+    };
+    // MTIME(4) XFL(1) OS(1)
+    let mut i = 0usize;
+    while i < 6 {
+        if br.byte_opt().is_none() {
+            return Err(String::from("truncated gzip header"));
+        }
+        i += 1;
+    }
+    if flg & 4 != 0 {
+        let x0 = match br.byte_opt() {
+            Some(v) => v as usize,
+            None => return Err(String::from("truncated gzip extra field")),
+        };
+        let x1 = match br.byte_opt() {
+            Some(v) => v as usize,
+            None => return Err(String::from("truncated gzip extra field")),
+        };
+        let xlen = x0 | (x1 << 8);
+        let mut k = 0usize;
+        while k < xlen {
+            if br.byte_opt().is_none() {
+                return Err(String::from("truncated gzip extra field"));
+            }
+            k += 1;
+        }
+    }
+    if flg & 8 != 0 {
+        loop {
+            match br.byte_opt() {
+                Some(0) => break,
+                Some(_) => {}
+                None => return Err(String::from("truncated gzip filename")),
+            }
+        }
+    }
+    if flg & 16 != 0 {
+        loop {
+            match br.byte_opt() {
+                Some(0) => break,
+                Some(_) => {}
+                None => return Err(String::from("truncated gzip comment")),
+            }
+        }
+    }
+    if flg & 2 != 0 {
+        if br.byte_opt().is_none() || br.byte_opt().is_none() {
+            return Err(String::from("truncated gzip header CRC"));
+        }
+    }
+    Ok(true)
+}
+
+/// Decode a whole gzip file sequentially, sending decompressed chunks to `tx`.
+/// The file cursor is expected to be at `initial.len()` bytes already read into `initial`.
+pub fn decode_file_to_sender(
+    file: fs::File,
+    initial: Vec<u8>,
+    tx: std::sync::mpsc::SyncSender<(Vec<u8>, usize)>,
+) -> Result<(), String> {
+    let mut br = BitReader::new(file, initial);
+    let mut dec = GzDecoder::new();
+    let mut members = 0usize;
+    loop {
+        if !read_header(&mut br)? {
+            break;
+        }
+        dec.crc = 0xffffffff;
+        dec.member_size = 0;
+        inflate_blocks(&mut dec, &mut br, &tx)?;
+        br.align();
+        // Send/flush the member's remaining bytes and finish its CRC/size before
+        // checking the trailer, so every member is streamed without buffering it whole.
+        dec.flush(&tx)?;
+        let mut trailer = [0u8; 8];
+        let mut i = 0usize;
+        while i < 8 {
+            match br.byte_opt() {
+                Some(v) => trailer[i] = v,
+                None => return Err(String::from("truncated gzip trailer")),
+            }
+            i += 1;
+        }
+        let expected_crc = (trailer[0] as u32)
+            | ((trailer[1] as u32) << 8)
+            | ((trailer[2] as u32) << 16)
+            | ((trailer[3] as u32) << 24);
+        let expected_size = (trailer[4] as u32)
+            | ((trailer[5] as u32) << 8)
+            | ((trailer[6] as u32) << 16)
+            | ((trailer[7] as u32) << 24);
+        if (dec.crc ^ 0xffffffff) != expected_crc {
+            return Err(String::from("Corrupt GZIP trailer: CRC mismatch"));
+        }
+        if dec.member_size != expected_size {
+            return Err(String::from("Corrupt GZIP trailer: ISIZE mismatch"));
+        }
+        members += 1;
+    }
+    if br.io_err {
+        return Err(String::from("I/O error reading gzip input"));
+    }
+    if members == 0 {
+        return Err(String::from("empty gzip stream"));
+    }
+    dec.flush(&tx)?;
+    Ok(())
+}

@@ -29,8 +29,8 @@
 
 | 工具 | 线程 | wall-clock | wall 吞吐 | 每核吞吐 |
 |---|---:|---:|---:|---:|
-| **rtqc** | 1 | **228.7s** | **429.6 MB/s** | **429.6 MB/s** |
-| **rtqc** | 4 | **214.4s** | **458.3 MB/s** | **114.6 MB/s** |
+| **rtqc** | 1 | **253.4s** | **387.8 MB/s** | **387.8 MB/s** |
+| **rtqc** | 4 | **221.1s** | **444.5 MB/s** | **111.1 MB/s** |
 | FastQC-Rust v1.1.1 | 1 | 269.62s | 364.4 MB/s | 364.4 MB/s |
 | FastQC-Rust v1.1.1 | 4 | 223.93s | 438.8 MB/s | 109.7 MB/s |
 | Sequali 1.0.2 | 1（逐文件串行） | 349.8s | 280.9 MB/s | 280.9 MB/s |
@@ -38,10 +38,10 @@
 
 结论：
 
-- **单线程**：rtqc wall 429.6 MB/s > FastQC-Rust 364.4 > Sequali 280.9 MB/s；
+- **单线程**：rtqc wall 387.8 MB/s > FastQC-Rust 364.4 > Sequali 280.9 MB/s；
   每核吞吐同样领先。
-- **多线程**：rtqc wall 458.3 MB/s > FastQC-Rust 438.8 > Sequali 402.0 MB/s；
-  rtqc 每核 114.6 MB/s > FastQC-Rust 109.7 > Sequali 40.2 MB/s。
+- **多线程**：rtqc wall 444.5 MB/s > FastQC-Rust 438.8 > Sequali 402.0 MB/s；
+  rtqc 每核 111.1 MB/s > FastQC-Rust 109.7 > Sequali 40.2 MB/s。
 - Sequali 一次只接受一个输入文件；其多线程口径按 10 个单线程进程并行跑完整个十文件套件测得。
 - 实测基线文件保留在 `/home/aibox/rtqc_bench98/`（可通过上面的生成命令复现）。
 
@@ -49,31 +49,34 @@
 
 | 工具 | 短读 `bench1g` | 长读 `long1g` |
 |---|---:|---:|
-| **rtqc** | **560.3 MB/s** | **460.6 MB/s** |
+| **rtqc** | **555.5 MB/s** | **520.7 MB/s** |
 | Sequali 1.0.2 | 353.2 MB/s | 291.6 MB/s |
 | FastQC-Rust v1.1.1 | 331.7 MB/s | 400.9 MB/s |
 | Java FastQC v0.13.0 | 25.0 MB/s（53MB 文件测） | 7.5 MB/s |
 
-长读场景 rtqc 同样超过 Sequali（460.6 vs 291.6 MB/s）和 FastQC-Rust（460.6 vs 400.9 MB/s）。
+长读场景 rtqc 同样超过 Sequali（520.7 vs 291.6 MB/s）和 FastQC-Rust（520.7 vs 400.9 MB/s）。
 
 ## 4. 531 MB 十文件套件（热缓存）
 
 | 工具 | 线程 | wall-clock | wall 吞吐 | 每核吞吐 |
 |---|---:|---:|---:|---:|
-| **rtqc** | 1 | **1.070s** | **496.4 MB/s** | **496.4 MB/s** |
-| **rtqc** | 4 | **0.443s** | **1199.3 MB/s** | **299.8 MB/s** |
-| FastQC-Rust v1.1.1 | 1 | 2.034s | 261.2 MB/s | 261.2 MB/s |
-| FastQC-Rust v1.1.1 | 4 | 0.708s | 750.9 MB/s | 187.7 MB/s |
-| Sequali 1.0.2 | 1（10 文件串行） | 11.932s | 44.5 MB/s | 44.5 MB/s |
-| Sequali 1.0.2 | 10 文件并行 | 1.420s | 374.1 MB/s | 37.4 MB/s |
+| **rtqc** | 1 | **1.070s** | **496.6 MB/s** | **496.6 MB/s** |
+| **rtqc** | 4 | **0.427s** | **1245.5 MB/s** | **311.4 MB/s** |
+| FastQC-Rust v1.1.1 | 1 | 2.033s | 261.4 MB/s | 261.4 MB/s |
+| FastQC-Rust v1.1.1 | 4 | 0.707s | 751.2 MB/s | 187.8 MB/s |
+| Sequali 1.0.2 | 1（10 文件串行） | 11.474s | 46.3 MB/s | 46.3 MB/s |
+| Sequali 1.0.2 | 10 文件并行 | 1.359s | 390.9 MB/s | 39.1 MB/s |
 
 ## 5. gzip 与 zlib 解压专项
 
 | 工具 | 输入 | 线程 | 时间 | 吞吐 |
 |---|---|---:|---:|---:|
-| **rtqc** | `bench50.fastq.gz` 28.4 MB | 1 | **0.240s** | **118.2 MB/s**（压缩字节） |
-| FastQC-Rust v1.1.1 | 同上 | 1 | 0.308s | 92.3 MB/s |
+| **rtqc**（流式解码） | `bench50.fastq.gz` 28.4 MB | 1 | **0.184s** | **154.5 MB/s**（压缩字节） |
+| FastQC-Rust v1.1.1 | 同上 | 1 | 0.161s | 176.6 MB/s |
 | Java FastQC v0.13.0 | 同上 | 1 | 3.104s | 9.2 MB/s |
+
+流式 gzip 路径解码线程与解析线程通过有界通道重叠执行；212.6 MB 解压输出（113.6 MB `.gz`）实测峰值 RSS 62.5 MB，
+内存不随文件大小增长，并校验每个 member 的 CRC32 / ISIZE。
 
 zlib 解压专项（28.4 MB zlib → 53.1 MB，输出吞吐）：
 
@@ -87,18 +90,25 @@ Rattle zlib 比 zlib-rs 0.6.6 快约 **15%**（569.6 vs 493.5 MB/s）。
 ## 6. 关键优化（本轮）
 
 - 单文件流式 FASTQ 解析：独立 reader 线程 + 有界缓冲池通道（IO 与解析重叠，消除大文件整读内存）
-- `BASE_CODE[256]` 无分支查表计数；融合 seq/qual 热循环
-- 扁平化质量直方图（`qual_flat`）与位置碱基计数
-- 6 条默认 12bp 接头位并行 Shift-And 扫描（双 u64 状态机 + 合并命中分支）
-- **SIMD（`u8x32`）** 换行查找与 lowercase 检测；16/8 字节 SWAR tail
-- **模块级线程**：单文件 `-t>1` 时把连续的模块组并发执行（Basic/质量/tile、content/GC/N/length、dup/overrep、adapter/kmer），按报告固定顺序拼接 data/summary，输出逐字节不变
-- 重复序列键扁平字节 arena，避免逐读分配
-- gzip 解码独立线程、`-t` 文件级线程并行
-- 支持 `--casava` 分组/过滤、目录输入、`fastqc.fo`、自定义 `-a/-c`、`--dup_length`
+- 流式 gzip 解码器（`src/gzip.rt`）：64 KiB 输入缓冲 + 32 KiB 滑窗，边解压边向解析线程发送 1 MiB 块，
+  支持多成员 gzip、stored/fixed/dynamic DEFLATE，slice-by-8 CRC32 与 ISIZE 校验
+- 单文件 `-t 4` 统计阶段按模块组并行（质量直方图 / 位置碱基+GC / 接头+去重 / tile+kmer），合并后输出逐字节不变；
+  1 GB 单文件 4 线程：短读 555.5 → 767.2 MB/s，长读 520.7 → 690.6 MB/s
+- `--limits` 阈值/ignore 解析、`--casava` 过滤分母修正、未知选项报错、流式解析错误时关闭通道避免死锁
+- 接头 enrichment 改差分数组（命中只 +1，渲染前前缀和），长读多 polyA 时由 O(read_len) 降为 O(1)
+- 去重桶哈希混入高位（修复 ×31 低位只依赖部分碱基的问题）
+- 质量直方图热路径：长读用 128×u16 每位置紧凑桶（约 6.4 MB@25kb），每 32768 reads 汇总；短读走直接扁平表
+- GC 前缀统计在 seq 热循环顺带完成，消除 >100 非整百长度读段的重复扫描
+- `BASE_CODE[256]` 无分支查表计数；6 条默认 12bp 接头位并行 Shift-And 扫描
+- SIMD（`u8x32`）换行查找与 lowercase 检测；16/8 字节 SWAR tail
+- gzip 解码独立线程、`-t` 文件级线程并行；支持 `--casava` 分组/过滤、目录输入、`fastqc.fo`、自定义 `-a/-c`、`--dup_length`
 
 ## 7. 正确性回归（同轮最终验证）
 
 - `bazel build //:rtqc` → exit 0
-- `python3 tests/compare_golden.py` → ALL OK（全部 11 个默认模块逐字节一致）
+- `python3 tests/compare_golden.py` → ALL OK（含新增 200,001 reads 科学计数法黄金用例 `bigsci.fastq.gz`）
+- `python3 tests/test_correctness.py` → ALL OK（CRC/ISIZE 损坏拒绝、50MB 坏文件 0.03s 退出无死锁、
+  `--limits` ignore/阈值、未知选项/缺值报错、Casava 过滤分母、`-t4` 统计并行与 `-t1` 逐字节一致、
+  多块流式 gzip 与 plain 一致、lowercase 等价）
 - 单/多成员 gzip、`--casava`/`--nofilter`、`--dup_length`、自定义 `-a/-c`、目录/多文件、
   `-t` 线程、`fastqc.fo`、Kmer 启用路径、长读数据与 Java FastQC v0.13.0 对照通过

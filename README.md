@@ -16,8 +16,8 @@
 | M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | ✅ 功能完成：黄金 7/7 逐字节一致（**Java FastQC v0.13.0 基线**）；stdin(`stdin:NAME`)、`--nogroup`/`--outdir`/`--phred64`、错误路径对齐 ✓；已验证并接入 19 个纯函数（`core.rt`：count、upper_byte、gc_percent、count_a/c/g/t/n、seq_len、gc_count、sum_u64、median_length、pos_percentile、pos_mean_parts、percentile_of、group_percentile_parts、group_mean_value、linear_interval、make_groups）；全部统计/分组纯函数已迁入 plain Rattle 并带 AnTT 规约与证明 |
 | M3 | 二期：Per tile、Per sequence GC content（理论分布）、Adapter Content、Kmer Content（`--kmers` 开启，默认禁用）+ Casava tile 头解析 | ✅ 完成：模块 3/6/11 纳入黄金逐字节对比 7/7 全过；Kmer 启用路径与启用 kmer 的 FastQC v0.13.0 对比一致；`--nogroup`/`--phred64` 回归通过 |
 | M4 | 二期：Sequence Duplication Levels、Overrepresented sequences（151 条内置 contaminant、自定义 `-a/-c` 库、`--dup_length`、10 万唯一序列冻结与迭代外推、`fastqc.fo`） | ✅ 完成：全部 12 模块中的 11 个默认模块纳入黄金比对比，7/7 逐字节一致（含并列排序、空文件 NaN、外推边界） |
-| M5 | 三期：gzip 输入（复用 Rattle `examples/zlib` 已验证 inflate，独立解压线程，支持多成员 gzip） | ✅ 完成：单成员/多成员 `.gz` 全模块逐字节一致；单文件 gzip 118.2 MB/s > FastQC-Rust 92.3 MB/s |
-| M6 | 三期：多文件、目录输入、`--casava`/`--nofilter`、`--dup_length`、`fastqc.fo`、SIMD 热路径、模块级 + 文件级线程并行、性能达标 | ✅ 完成；98.25GB 十文件套件（含长读，冷盘）实测超过 FastQC-Rust v1.1.1 与 Sequali 1.0.2（见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)）：rtqc 单线程 429.6 MB/s、4 线程 458.3 MB/s（每核 114.6）；FastQC-Rust 364.4 / 438.8（每核 109.7）；Sequali 280.9 / 402.0（每核 40.2）；长读 1GB rtqc 460.6 > FastQC-Rust 400.9 > Sequali 291.6；Rattle zlib 569.6 MB/s > zlib-rs 493.5 MB/s |
+| M5 | 三期：gzip 输入（流式 inflate、独立解码线程+解析流水线、CRC/ISIZE 校验、多成员 gzip） | ✅ 完成：单成员/多成员 `.gz` 全模块逐字节一致；28.4MB `.gz` 0.184s（154.5 MB/s 压缩字节），212MB 解压峰值 RSS 62.5MB 不随文件增长 |
+| M6 | 三期：多文件、目录输入、`--casava`/`--nofilter`、`--dup_length`、`fastqc.fo`、SIMD 热路径、单文件统计并行 + 文件级线程并行、性能达标 | ✅ 完成；98.25GB 十文件套件（含长读，冷盘）实测超过 FastQC-Rust v1.1.1 与 Sequali 1.0.2（见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)）：rtqc 单线程 387.8 MB/s、4 线程 444.5 MB/s（每核 111.1）；FastQC-Rust 364.4 / 438.8（每核 109.7）；Sequali 280.9 / 402.0（每核 40.2）；长读 1GB rtqc 520.7 > FastQC-Rust 400.9 > Sequali 291.6；单文件 1GB `-t4` 统计并行：短读 767.2、长读 690.6 MB/s；Rattle zlib 569.6 MB/s > zlib-rs 493.5 MB/s |
 
 ### 本地运行 / 测试
 
@@ -25,7 +25,17 @@
 bazel build //:rtqc                     # 编译 + 证明检查
 ./bazel-bin/rtqc tests/fastq/smoke.fastq  # 输出到 ./smoke_fastqc/{fastqc_data.txt,summary.txt}
 python3 tests/compare_golden.py         # 与 FastQC v0.13.0 黄金输出逐字节比对
+python3 tests/test_correctness.py       # 边界/错误路径回归（CRC、死锁、limits、casava 等）
 ```
+
+### 构建环境
+
+- `MODULE.bazel` 默认把 Rattle 当作同级目录 `../rattle-main/rattle`（即 `your-work/rattle-main/rattle` 与 `your-work/rtqc`）。
+- 若 Rattle 在其他路径，不需要改仓库文件，直接覆盖仓库：
+  ```sh
+  bazel build //:rtqc --override_repository=rattle=/path/to/rattle
+  ```
+- `.bazelrc` 中的本地 distdir / downloader 路径均使用 `%workspace%`，不依赖固定用户名路径。
 
 ## 文档
 
