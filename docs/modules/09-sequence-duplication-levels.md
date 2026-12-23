@@ -80,7 +80,7 @@ render: 外推（getCorrectedCount 迭代连乘公式，见 14 §9.2）→ 槽�
 - **哈希表选型**（决定证明成本）：
   a. 库 HashMap：性能最好、契约最薄 ⚠️ 评估 `with_maps` 引理集
   b. 排序数组 + 手写探查（Rattle 可证明性最好，速度慢常数）
-  c. 2^17 开放寻址 + FNV（自己写：证明中等，性能近 HashMap）——倾向先在分文档 M0.5 里做个 200 行 spike 对比
+  c. 2^17 开放寻址 + FNV（自己写：证明中等，性能近 HashMap）——倾向在实现前（M4）做个 200 行 spike 对比
 - 内存上界：U × 75B ≈ 7.5MB（key 截断保证）
 - seq_key 的 `Vec<u8>` 复用缓冲，避免逐 key 分配
 

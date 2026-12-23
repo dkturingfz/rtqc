@@ -13,7 +13,7 @@
 >>END_MODULE
 ```
 
-- 原版实现类：`uk.ac.babraham.FastQC.Modules.<类名>`（⚠️ M0.5 核对确切类名与源码路径）
+- 原版实现类：`uk.ac.babraham.FastQC.Modules.<类名>`（⚠️ M1 核对确切类名与源码路径）
 - 小数位 / 千分位 / 舍入方式（Java `Math.round`? `%.2f`? Locale 陷阱？）：<待核对>
 - summary.txt 行：`<PASS|WARN|FAIL>\t<模块名>\t<文件名>`（列顺序 ⚠️ 核对）
 
@@ -58,7 +58,7 @@ render(state) := ...
 | RastQC | ⚠️ | 论文已披露的坑：<如有> |
 | falco | ⚠️ | |
 
-裁决记录（分歧以何者为准、理由）：<M0.5 填>
+裁决记录（分歧以何者为准、理由）：<M1 填>
 
 ## 6. Rattle 实现笔记
 

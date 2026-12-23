@@ -191,7 +191,7 @@ rtqc/
 ├── tests/                  # 黄金数据 + 与原版 diff 的脚本
 └── docs/
     ├── DESIGN.md           # 本文件（总设计）
-    └── modules/            # M0.5 产出：每模块一份（12 份），算法、阈值出处、规约草稿
+    └── modules/            # M1 产出：每模块一份（12 份），算法、阈值出处、规约草稿
 ```
 
 ---
@@ -200,17 +200,17 @@ rtqc/
 
 | 里程碑 | 内容 | 完成标志 |
 |---|---|---|
-| **M0 工具链** | bootstrap Rattle 编译器；`echo hello \| bazel run //tests/programs/cat` 通过；建 GitHub 仓库 `rtqc` + CI（bazel build + 黄金测试） | CI 绿 |
-| **M0.5 算法规约（先确定算法）** | 对 12 个模块逐个写 `docs/modules/NN-名称.md`：精确伪码、原版阈值及出处（Java 源码行级核对）、边界与容错语义、AnTT 规约草稿；交叉核对 RastQC/FastQC-Rust/falco 的同名实现，分歧点记录并裁决（以原版为准） | 12 份分文档评审通过，无未裁决分歧 |
-| **M1 一期：核心模块** | 单文件（普通 FASTQ + stdin）；模块 1/2/4/5/7/8；输出 `fastqc_data.txt`/`summary.txt`；**与原版逐行 diff 为零**；解析器与统计模块带功能规约 | 黄金测试 6 模块全一致 |
-| **M2 二期：复杂模块** | GC（理论分布）、tile、adapter、k-mer（p 值）；casava 头解析 | 12 模块判定一致 |
-| **M3 二期：哈希模块** | duplication、overrepresented + 接头库 | 全 12 模块数值一致 |
-| **M4 三期：gzip** | 复用 `examples/zlib` 的已验证 inflate，独立解压线程 | .gz 输入全模块一致 |
-| **M5 三期：多文件与性能** | 目录/`.fo` 列表/`--casava`；SIMD 与模块级线程化；基准测试：参照 FastQC-Rust 的 98GB 十文件套件（Illumina WES/AVITI/ONT/BAM），**同机同数据实测 FastQC-Rust v1.1（兼容赛道）与 Sequali（每核效率赛道，尤其长读）**，分单线程/多线程两口径 | **性能报告：wall-clock 与每核吞吐均超过两个参照中的较强者**；另加 Rattle zlib 与 zlib-rs 的解压专项对比 |
+| **M1 算法规约（已完成）** | 对 12 个模块逐个写 `docs/modules/NN-名称.md`：精确伪码、原版阈值及出处（Java 源码行级核对）、边界与容错语义、AnTT 规约草稿；交叉核对 RastQC/FastQC-Rust/falco 的同名实现，分歧点记录并裁决（以原版为准） | 12 份分文档评审通过，无未裁决分歧 |
+| **M2 一期：核心模块** | 单文件（普通 FASTQ + stdin）；模块 1/2/4/5/7/8；输出 `fastqc_data.txt`/`summary.txt`；**与原版逐行 diff 为零**；解析器与统计模块带功能规约 | 黄金测试 6 模块全一致 |
+| **M3 二期：复杂模块** | GC（理论分布）、tile、adapter、k-mer（p 值）；casava 头解析 | 12 模块判定一致 |
+| **M4 二期：哈希模块** | duplication、overrepresented + 接头库 | 全 12 模块数值一致 |
+| **M5 三期：gzip** | 复用 `examples/zlib` 的已验证 inflate，独立解压线程 | .gz 输入全模块一致 |
+| **M6 三期：多文件与性能** | 目录/`.fo` 列表/`--casava`；SIMD 与模块级线程化；基准测试：参照 FastQC-Rust 的 98GB 十文件套件（Illumina WES/AVITI/ONT/BAM），**同机同数据实测 FastQC-Rust v1.1（兼容赛道）与 Sequali（每核效率赛道，尤其长读）**，分单线程/多线程两口径 | **性能报告：wall-clock 与每核吞吐均超过两个参照中的较强者**；另加 Rattle zlib 与 zlib-rs 的解压专项对比 |
 
-M0.5 开工前需要本机可跑的参照工具：原版 FastQC（Java）、FastQC-Rust、falco（可选），用于交叉核对；黄金数据拟用 SRA 真实样本（5 物种，含 Illumina 短读与边缘情况：空文件、超短读、N 极多、含接头）。
+> **环境准备（非项目里程碑）**：本机需可运行的参照工具——原版 FastQC（Java v0.13.0，唯一权威）、FastQC-Rust（v1.1.x）、falco（可选），用于交叉核对；黄金数据拟用 SRA 真实样本（5 物种，含 Illumina 短读与边缘情况：空文件、超短读、N 极多、含接头）。
+> 工具链（Bazel + Rattle 编译器自举）与仓库搭建同属环境/基础设施，不计入项目里程碑。
 
-每个里程碑开工前，先在 `docs/modules/` 写该里程碑涉及模块的分文档（算法精确伪码、原版阈值出处、AnTT 规约草稿）。
+各里程碑开工前须确认涉及模块的分文档已固化（M1 已完成全部 12 模块 + 解析器的源码级核对）。
 
 ---
 

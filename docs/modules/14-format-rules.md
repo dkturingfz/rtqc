@@ -240,7 +240,7 @@ if ≥1e9: /=1e9, " Gbp"; elif ≥1e6: /=1e6, " Mbp"; elif ≥1e3: /=1e3, " kbp"
 
 - `new Sequence(this, seq.toUpperCase(), quality, id)`——**所有模块看到的 seq 已 uppercase**（colorspace 转换也先 toUpperCase）。13 文档的"大小写处理"确认：uppercase 后再进各模块
 
-### 10.8 rtqc 仍待核对（小尾巴，非阻塞——M0.5 至此收尾）
+### 10.8 rtqc 仍待核对（小尾巴，非阻塞——M1 至此收尾）
 
 - [ ] `ignoreFilteredSequences()` 各模块完整清单（Casava 过滤 read：目前确认 PerTile/PerBaseQuality/Overrep/BasicStats(返回false) ；其余各模块看源码）
 - [ ] 解析错误传播路径：抛 SequenceFormatException 后 CLI 的输出/退出码/报告面板
@@ -249,7 +249,7 @@ if ≥1e9: /=1e9, " Gbp"; elif ≥1e6: /=1e6, " Mbp"; elif ≥1e3: /=1e3, " kbp"
 - [ ] PerSequenceQualityScores.calculateDistribution 的众数 tie-break 细节
 - [ ] AdapterContent 的 ignoreFilteredSequences 是否覆写（默认 false?）
 
-**M0.5 状态：完成。** 16 项源码级核对全部完成（§9 九项 + §10 七项），另加解析器全套源码确认（13 号文档）。
-剩余 6 条小尾巴均为二期/实现期顺手可核，不阻塞 M1。
+**M1（算法规约）状态：完成。** 16 项源码级核对全部完成（§9 九项 + §10 七项），另加解析器全套源码确认（13 号文档）。
+剩余 6 条小尾巴均为二期/实现期顺手可核，不阻塞 M2。
 
 
