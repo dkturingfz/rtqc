@@ -1,4 +1,6 @@
 # rtqc Bazel options — kept in step with rattle/.bazelrc (the toolchain's defaults).
+# Local mirror of slow downloads (protobuf, ...): common --distdir=%workspace%/.bazel-distdir
+common --distdir=/home/aibox/rattle/rtqc/.bazel-distdir
 build --@rules_rust//rust/toolchain/channel=nightly
 build --incompatible_strict_action_env
 build --sandbox_default_allow_network=false
@@ -6,3 +8,6 @@ build --keep_going
 test --test_output=errors
 test --test_timeout=600,1800,10800,10800
 try-import %workspace%/user.bazelrc
+
+# Rewrite static.rust-lang.org to the rsproxy mirror (see .bazel-downloader)
+common --experimental_downloader_config=/home/aibox/rattle/rtqc/.bazel-downloader

@@ -1,0 +1,2 @@
+# Bazel --experimental_downloader_config: rewrite slow rust dist URLs to the rsproxy mirror.
+rewrite static.rust-lang.org/(.*) rsproxy.cn/$1

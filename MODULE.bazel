@@ -16,6 +16,9 @@ local_path_override(
 # uses for `@antt_src//:antt` (see rattle/MODULE.bazel).
 bazel_dep(name = "rules_rust", version = "0.74.0")
 
+# Override the transitive protobuf (rules_rust's pin) to the latest release.
+bazel_dep(name = "protobuf", version = "37.1")
+
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",

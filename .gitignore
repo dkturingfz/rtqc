@@ -9,3 +9,6 @@ bazel-*
 # Bazel module lock (mirrors rattle/tests/outside/.gitignore)
 /MODULE.bazel.lock
 /user.bazelrc
+
+# Local distdir for Bazel downloads (see .bazelrc)
+/.bazel-distdir/
