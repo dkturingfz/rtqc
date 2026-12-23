@@ -29,3 +29,16 @@ pub fn upper_byte(b: u8) -> u8
         b
     }
 }
+
+/// BasicStats %GC：((g+c)*100)/(a+c+g+t)，整数除法截断；分母 0 → 0。
+/// 计数用 u32（内部提升到 u64 计算，无溢出义务）。
+pub fn gc_percent(a: u32, c: u32, g: u32, t: u32) -> usize
+    ensures { result ≡ specs.gc-percent-of a c g t }
+{
+    let acgt: u64 = (a as u64) + (c as u64) + (g as u64) + (t as u64);
+    if acgt == 0 {
+        0
+    } else {
+        (((g as u64) + (c as u64)) * 100 / acgt) as usize
+    }
+}

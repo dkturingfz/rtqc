@@ -66,6 +66,10 @@ abbrev pub gc-percent : List ℕ → ℕ
 gc-percent xs = cond (eqb (count-a xs + count-t xs + count-g xs + count-c xs) zero) zero
                      (((count-g xs + count-c xs) * 100) / (count-a xs + count-t xs + count-g xs + count-c xs))
 
+-- 从四个碱基计数算 %GC：((g+c)*100)/(a+c+g+t)，整数除法截断；分母 0 → 0
+abbrev pub gc-percent-of : (a c g t : ℕ) → ℕ
+gc-percent-of a c g t = cond (eqb (a + c + g + t) zero) zero (((g + c) * 100) / (a + c + g + t))
+
 -- 07 Per base N content 的 N 占比：100*n/len（原版：非 N 的一切字符都算 notN，故分母=字符总数）
 abbrev pub n-percent : List ℕ → ℕ
 n-percent xs = cond (eqb (length xs) zero) zero ((count-n xs * 100) / length xs)
