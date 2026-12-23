@@ -14,8 +14,8 @@
 --      纯函数规约草稿定稿以对应模块文档为准。
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
-from native.Bool use eqb
-from std.Bool use cond
+from native.Bool use eqb, leb
+from std.Bool use cond, ◌&&◌
 from std.List use List, [], ◌∷◌
 from native.List use length
 
@@ -30,6 +30,10 @@ abbrev pub N : ℕ
 N = 78
 abbrev pub T : ℕ
 T = 84
+
+-- ASCII 小写字母转大写（解析器 uppercase 规则）
+abbrev pub upper-byte : ℕ → ℕ
+upper-byte b = cond (leb 97 b && leb b 122) (b - 32) b
 
 -- ───────────────────────── 01 Basic Statistics ─────────────────────────
 

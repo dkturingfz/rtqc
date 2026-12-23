@@ -18,3 +18,14 @@ pub fn count(b: u8, xs: &[u8]) -> usize
     }
     n
 }
+
+/// ASCII 小写转大写（specs.upper-byte 的数学定义）。
+pub fn upper_byte(b: u8) -> u8
+    ensures { result ≡ specs.upper-byte b }
+{
+    if b >= b'a' && b <= b'z' {
+        b - 32
+    } else {
+        b
+    }
+}

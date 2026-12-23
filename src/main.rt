@@ -229,11 +229,7 @@ fn new_stats() -> Stats {
 }
 
 fn upper(b: u8) -> u8 {
-    if b >= b'a' && b <= b'z' {
-        b - 32
-    } else {
-        b
-    }
+    core::upper_byte(b)
 }
 
 fn add_record(st: &mut Stats, seq_raw: &[u8], qual: &[u8]) {
