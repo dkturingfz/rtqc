@@ -12,9 +12,10 @@ from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-o
     core-pos_percentile-returns-then-count-total-goal, core-pos_percentile-loop-j-preserved-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.specs use count, sum
+from Rattle.rtqc.specs use count, sum, scan-threshold, percentile-of, pos-percentile, thr-of
 from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or, drop-eq-get_or-cons, get_or-drop, length-drop, drop-drop
 from std.Path use sym, ap, ◌∙◌
+from std.Option use Option, none, some
 from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff, eqb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
@@ -142,3 +143,27 @@ core-pos_percentile-returns-then-count-total known =
   let hleb_tot : leb known.args.total known.count.result ≡ true =
     (leb-eq-true_iff known.args.total known.count.result).1 known.if-count-total.is in
   grind only (scan_inv, hdrop, v_eq, known.count.is, hleb_off, hleb_tot)
+
+-- scan-threshold 命中位置小于 i + 列表长度
+pub scan_threshold_bound : (i acc total : ℕ) (xs : List ℕ) (k : ℕ)
+    → scan-threshold i acc total xs ≡ some k → k < i + length xs
+unfolding scan-threshold
+scan_threshold_bound i acc total [] k e = absurd (cc only e)
+scan_threshold_bound i acc total (x ∷ xs) k e =
+  elim (leb total (acc + x)) as (λ b. cond b (some i) (scan-threshold (suc i) (acc + x) total xs) ≡ some k → k < i + length (x ∷ xs)) [
+  | true ↦ λ e'. grind only (e')
+  | false ↦ λ e'. grind only (scan_threshold_bound (suc i) (acc + x) total xs k e')
+  ] e
+
+-- percentile-of 给出的下标小于直方图长度
+pub percentile_bound : (offset p : ℕ) (h : List ℕ) (k : ℕ)
+    → percentile-of offset p h ≡ some k → k < length h
+unfolding percentile-of pos-percentile
+percentile_bound offset p h k e =
+  (elim (thr-of (sum h) p) as (λ o. (elim o [ some t ↦ pos-percentile t offset h | none ↦ none ]) ≡ some k → k < length h) [
+  | some t ↦ λ e1. elim (leb offset (length h)) as (λ b. cond b (scan-threshold 0 0 t (drop offset h)) none ≡ some k → k < length h) [
+      | true ↦ λ e2. grind only (scan_threshold_bound 0 0 t (drop offset h) k e2, length-drop offset h)
+      | false ↦ λ e2. absurd (cc only e2)
+    ] e1
+  | none ↦ λ e1. absurd (cc only e1)
+  ]) e
