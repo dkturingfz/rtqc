@@ -17,6 +17,7 @@ from Rattle.rtqc.crate.needs use core-count-overflow_add-n-goal, core-gc_count-o
     core-exp_groups_vec-loop-starting-preserved-goal, core-exp_groups_vec-returns-goal,
     core-linear_groups_vec-loop-start-preserved-goal, core-linear_groups_vec-returns-goal
 mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Fastq
 
 from Rattle.rtqc.specs use count, sum, scan-threshold, percentile-of, pos-percentile, thr-of, gp-go, sum-lens, p10, lin-count, lin-go, linear-interval, linear-groups, exp-groups, exp-groups-go, exp-next, lin-end, lin-next-start, linear-groups-go
 from native.List use take-suc, take-length, take_of_length-le, get_elem?-eq-get_or, get_or, drop-eq-get_or-cons, get_or-drop, length-drop, drop-drop

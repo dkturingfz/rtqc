@@ -62,6 +62,33 @@ def main():
         r = run([p], cwd=root)
         ok &= check("gzip with bad text: the text is blamed", b"ID line didn't start" in r.stderr, repr(r.stderr[-200:]))
 
+        # 1c. a .gz of more than 1 MB is cut into chunks of 16 MB of text: -t must change nothing, errors included
+        rnd = random.Random(1)
+        bases, quals = bytes(b"ACGT"[i % 4] for i in range(256)), bytes(33 + i % 41 for i in range(256))
+        text = b"".join(b"@r%d\n%s\n+\n%s\n" % (i, rnd.randbytes(150).translate(bases), rnd.randbytes(150).translate(quals))
+                        for i in range(80_000))
+        packed = gzip.compress(text, 1)
+        cut = text.index(b"\n@r70000\n") + 1
+        wdir = os.path.join(root, "gz_chunks"); os.mkdir(wdir)
+        report = os.path.join(wdir, "t_fastqc", "fastqc_data.txt")
+        for name, data, message in [
+            ("whole", packed, b""),
+            ("bad record", gzip.compress(text[:cut] + b"X" + text[cut + 1:], 1), b"at line 280001"),
+            ("ends in a record", gzip.compress(text[:-152], 1) + gzip.compress(b""), b"Ran out of data"),
+            ("cut gzip data", packed[:len(packed) * 9 // 10], b"truncated gzip data"),
+            ("wrong crc", packed[:-8] + bytes([packed[-8] ^ 1]) + packed[-7:], b"invalid gzip data"),
+        ]:
+            p = os.path.join(wdir, "t.fastq.gz")
+            open(p, "wb").write(data)
+            got = []
+            for t in ["1", "2", "3", "4"]:
+                shutil.rmtree(os.path.dirname(report), ignore_errors=True)
+                r = run(["-t", t, "--outdir", wdir, p], timeout=60)
+                got.append((r.returncode, [l for l in r.stderr.splitlines() if message and message in l],
+                            open(report, "rb").read() if os.path.exists(report) else None))
+            good = got[0][2] is not None if name == "whole" else got[0][0] != 0 and got[0][1] != []
+            ok &= check("chunks of .gz, " + name + ": -t 1/2/3/4 agree", good and all(g == got[0] for g in got))
+
         # 2. large malformed file must not deadlock the streaming reader
         bigbad = os.path.join(root, "bigbad.fastq")
         with open(bigbad, "wb") as f:

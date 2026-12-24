@@ -13,6 +13,8 @@
 --      double 语义（mean 等输出为 Java double，见 02/04/06 文档）——先用整数骨架，
 --      纯函数规约草稿定稿以对应模块文档为准。
 
+pub mod Fastq
+pub from Fastq use *
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use cond, false, ◌&&◌

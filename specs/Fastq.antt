@@ -1,0 +1,98 @@
+-- rtqc — the FASTQ rule: a text is a list of lines, and a record is blank lines and then four lines.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from Rattle.rtqc.types use fastq-Outcome as Outcome
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ───────────────────────── Lines ─────────────────────────
+
+-- How many bytes come before the first "\n", or how many there are
+abbrev pub line-length : List ℕ → ℕ
+line-length [] = 0
+line-length (x ∷ text) = cond (eqb x 10) 0 (suc (line-length text))
+
+-- The text after n lines
+abbrev pub after : ℕ → List ℕ → List ℕ
+after zero text = text
+after (suc n) text = drop (suc (line-length (after n text))) (after n text)
+
+-- Puts a byte in front of the first line. A last line without a "\n" counts only if nothing can follow it.
+abbrev pub in-front : (last : Bool) → ℕ → List (List ℕ) → List (List ℕ)
+in-front last x [] = cond last ((x ∷ []) ∷ []) []
+in-front last x (line ∷ lines) = (x ∷ line) ∷ lines
+
+-- Splits at each "\n"
+abbrev pub raw-lines : (last : Bool) → List ℕ → List (List ℕ)
+raw-lines last [] = []
+raw-lines last (x ∷ text) = cond (eqb x 10) ([] ∷ raw-lines last text) (in-front last x (raw-lines last text))
+
+-- Drops one "\r" at the end
+abbrev pub strip : List ℕ → List ℕ
+strip [] = []
+strip (x ∷ []) = cond (eqb x 13) [] (x ∷ [])
+strip (x ∷ y ∷ line) = x ∷ strip (y ∷ line)
+
+abbrev pub lines : (last : Bool) → List ℕ → List (List ℕ)
+lines last text = map strip (raw-lines last text)
+
+-- ───────────────────────── Records ─────────────────────────
+
+pub data Seen : Type 0 where
+  read : (head seq qual : List ℕ) → Seen
+  nothing : Seen
+  bad-id : Seen
+  bad-mid : (mid : List ℕ) → Seen
+  cut : Seen
+
+abbrev pub starts-with : ℕ → List ℕ → Bool
+starts-with c [] = false
+starts-with c (x ∷ _) = eqb x c
+
+abbrev pub fourth : (last : Bool) (head seq : List ℕ) → List (List ℕ) → ℕ × Seen
+fourth last head seq [] = (0, cond last cut nothing)
+fourth last head seq (qual ∷ _) = (4, read head seq qual)
+
+-- A wrong third line is reported even if the fourth is missing
+abbrev pub after-head : (last : Bool) (head : List ℕ) → List (List ℕ) → ℕ × Seen
+after-head last head [] = (0, cond last cut nothing)
+after-head last head (seq ∷ []) = (0, cond last cut nothing)
+after-head last head (seq ∷ mid ∷ rest) = cond (starts-with 43 mid) (fourth last head seq rest) (0, bad-mid mid)
+
+abbrev pub skipped : ℕ → ℕ × Seen → ℕ × Seen
+skipped n (used, seen) = (n + used, seen)
+
+-- How many lines are used up, and what stands there
+abbrev pub next : (last : Bool) → List (List ℕ) → ℕ × Seen
+next last [] = (0, nothing)
+next last ([] ∷ rest) = skipped 1 (next last rest)
+next last ((c ∷ head) ∷ rest) = cond (eqb c 64) (after-head last (c ∷ head) rest) (0, bad-id)
+
+-- ───────────────────────── How the code's positions stand for these ─────────────────────────
+
+abbrev pub slice : List ℕ → ℕ × ℕ → List ℕ
+slice text (start, end) = take (end - start) (drop start text)
+
+abbrev pub seen : List ℕ → Outcome → Seen
+seen text (Outcome.Read head seq qual) = read (slice text head) (slice text seq) (slice text qual)
+seen text Outcome.Nothing = nothing
+seen text Outcome.BadId = bad-id
+seen text (Outcome.BadMid mid) = bad-mid (slice text mid)
+seen text Outcome.Cut = cut
+
+abbrev pub Within : ℕ → ℕ × ℕ → Type 0
+Within len (start, end) = (start ≤ end) × (end ≤ len)
+
+abbrev pub Places : ℕ → Outcome → Type 0
+Places len (Outcome.Read head seq qual) = Within len head × Within len seq × Within len qual
+Places len (Outcome.BadMid mid) = Within len mid
+Places len _ = Unit
+
+-- The line at `start` ends at `end`, and the one after it starts at `next`
+pub record IsLine (last : Bool) (text : List ℕ) (start end next : ℕ) : Type 0 where
+  pub first : lines last (drop start text) ≡ slice text (start, end) ∷ lines last (drop next text)
+  pub moves : drop next text ≡ after 1 (drop start text)
+  pub order : (start ≤ end) × (end ≤ next) × (start < next) × (next ≤ length text)

@@ -77,10 +77,26 @@
 | FastQC-Rust v1.1.1 | 同上 | 1 | 0.161s | 177.1 MB/s |
 | Java FastQC v0.13.0 | 同上 | 1 | 3.104s | 9.2 MB/s |
 
-> 上表和下面的内存数据测自旧的手写解码器。现已换成 [zstream-rt](https://github.com/dkturingfz/zstream-rt)，待在同一机器上重测。
+> 上表的 rtqc 一行测自旧的手写解码器，待在该机器上重测。
 
-流式 gzip 路径解码线程与解析线程通过有界通道重叠执行；212.6 MB 解压输出（113.6 MB `.gz`）实测峰值 RSS 62.5 MB，
-内存不随文件大小增长，并校验每个 member 的 CRC32 / ISIZE。
+换成 [zstream-rt](https://github.com/dkturingfz/zstream-rt) 并让 `.gz` 也走切块并行之后，在另一台机器（4 vCPU 云主机，
+Xeon 2.60GHz，热缓存）上各工具交错运行的中位数如下，只能与本表内的数字比较。`bench50.fastq` 由 `generate_suite.py` 的
+`write_short(路径, 250000, 100, 12345)` 生成，再用 `gzip -6` 压缩；第二个文件是它重复 6 次（170 MB → 319 MB）。
+
+| 工具 | 线程 | `bench50.fastq.gz`（28.4 MB） | 重复 6 次（170 MB） |
+|---|---:|---:|---:|
+| rtqc v0.1.7（手写解码器） | 1 | 0.335s | — |
+| rtqc v0.1.8（zstream-rt，统计串行） | 1 / 4 | 0.227s / 0.222s | 1.026s / 1.013s |
+| **rtqc**（zstream-rt，统计切块并行） | 1 | **0.223s** | **1.002s** |
+| | 2 | **0.212s** | **0.645s** |
+| | 4 | **0.183s** | **0.539s** |
+| FastQC-Rust v1.1.1 | 1 | 0.492s | 2.245s |
+| | 2 | 0.386s | 1.403s |
+| | 4 | 0.277s | 1.040s |
+
+rtqc 的 `.gz` 解码线程不计入 `-t`：`-t 1` 时 rtqc 的 CPU 时间为 0.329s（FastQC-Rust 0.492s）。
+
+`-t 1` 时解码线程与解析线程通过有界通道重叠执行；`-t 2` 以上由解码线程供给切块并行统计。内存不随文件大小增长，并校验每个 member 的 CRC32 / ISIZE。
 
 zlib 解压专项（28.4 MB zlib → 53.1 MB，输出吞吐）：
 
@@ -94,9 +110,9 @@ Rattle zlib 比 zlib-rs 0.6.6 快约 **15%**（569.6 vs 493.5 MB/s）。
 ## 6. 关键优化（本轮）
 
 - 单文件流式 FASTQ 解析：独立 reader 线程 + 有界缓冲池通道（IO 与解析重叠，消除大文件整读内存）
-- 流式 gzip（`src/gzip.rt`）：由带证明的 zstream-rt 解码并校验 CRC32 / ISIZE，边解压边向解析线程发送 1 MiB 块；
+- 流式 gzip（`src/gzip.rt`）：由带证明的 zstream-rt 解码并校验 CRC32 / ISIZE，解码线程边解压边送出 1 MiB 块；
   文件与 stdin 用同一个解码器
-- 单文件 `-t2/-t4` 统计并行：≥1MB 纯文本文件由单个 reader 一次读入并按 4 行记录边界切 16MB 块，
+- 单文件 `-t2/-t4` 统计并行：≥1MB 的文件（`.gz` 按压缩后大小算，先经解码线程）由单个 reader 一次读入并按 4 行记录边界切 16MB 块，
   通过 `Arc<Vec<u8>>` 无拷贝共享给常驻 chunk workers（核心统计）与 dup/tile/kmer sidecar；worker 常驻并复用 Stats，
   结束只合并一次；各块 GC pair 带块号流式重放以保持 f64 顺序；只读解析在遇到小写序列时才复制记录前缀。
   行号带文件基准行（错误消息与串行一致），不再预扫/重复读文件；记录间空行只计行号不打断 4 行切块，
@@ -110,7 +126,7 @@ Rattle zlib 比 zlib-rs 0.6.6 快约 **15%**（569.6 vs 493.5 MB/s）。
 - 单文件按记录切块并行（16MB 块，3 个 chunk worker + 1 个 dup/tile/kmer sidecar）；整数统计直接合并，GC 按块内 read 顺序打包 `(glen,gc)` 后顺序重放，保证 f64 累加逐位一致
 - GC 前缀统计在 seq 热循环顺带完成，消除 >100 非整百长度读段的重复扫描
 - `BASE_CODE[256]` 无分支查表计数；6 条默认 12bp 接头位并行 Shift-And 扫描
-- SIMD（`u8x32`）换行查找与 lowercase 检测；16/8 字节 SWAR tail
+- SIMD（`u8x32`）换行查找（带证明，见 `src/fastq.rt`）与 lowercase 检测；不足 32 字节的尾部逐字节处理
 - gzip 解码独立线程、`-t` 文件级线程并行；支持 `--casava` 分组/过滤、目录输入、`fastqc.fo`、自定义 `-a/-c`、`--dup_length`
 
 ## 7. 正确性回归（同轮最终验证）

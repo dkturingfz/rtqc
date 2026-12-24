@@ -22,9 +22,11 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::simd::prelude::*;
+use crate::fastq::Outcome;
 
 mod core;
 mod data;
+mod fastq;
 mod gzip;
 
 const QUAL_MAX: usize = 150;
@@ -2347,52 +2349,6 @@ fn load_u64(data: &[u8], i: usize) -> u64 {
         | ((data[i + 7] as u64) << 56)
 }
 
-#[inline(always)]
-fn find_newline(data: &[u8], start: usize) -> usize {
-    let n = data.len();
-    let nl = u8x32::splat(b'\n');
-    let mut i = start;
-    while i + 32 <= n {
-        let v = u8x32::from_slice(&data[i..i + 32]);
-        let mask = v.simd_eq(nl);
-        if mask.any() {
-            return i + (mask.to_bitmask().trailing_zeros() as usize);
-        }
-        i += 32;
-    }
-    while i + 8 <= n {
-        let w = load_u64(data, i);
-        let x = w ^ 0x0a0a0a0a0a0a0a0au64;
-        let m = x.wrapping_sub(0x0101010101010101u64) & (!x) & 0x8080808080808080u64;
-        if m != 0 {
-            return i + ((m.trailing_zeros() as usize) / 8);
-        }
-        i += 8;
-    }
-    while i < n && data[i] != b'\n' {
-        i += 1;
-    }
-    i
-}
-
-/// The line at `start`: where its text ends (without "\n" or "\r\n") and where the next one starts.
-/// None at the end of the data, or if the line may go on in data still to come (`last` is false).
-#[inline(always)]
-fn line_at(data: &[u8], start: usize, last: bool) -> Option<(usize, usize)> {
-    if start >= data.len() {
-        return None;
-    }
-    let j = find_newline(data, start);
-    if j >= data.len() && !last {
-        return None;
-    }
-    let mut end = j;
-    if end > start && data[end - 1] == b'\r' {
-        end -= 1;
-    }
-    Some((end, if j < data.len() { j + 1 } else { j }))
-}
-
 /// Start and end of each line of a record that is used.
 struct Record {
     head: (usize, usize),
@@ -2400,54 +2356,23 @@ struct Record {
     qual: (usize, usize),
 }
 
-/// The only FASTQ rule: blank lines, then exactly four lines, as in FastQC's FastQFile.
-/// Reads the record at `pos` and moves `pos` and `line_no` (lines read so far) past it.
-/// None means that no whole record is left: the end if `last`, else the caller adds data
-/// after `pos` and asks again. Every way of reading a file goes through this function.
+/// Reads the record at `pos` and moves `pos` and `line_no` (lines read so far) past it, and past blank lines.
+/// None means that no whole record is left: the end if `last`, else the caller adds data after `pos`
+/// and asks again. The rule itself is `fastq::next_record`, which is proved.
 #[inline(always)]
 fn next_record(data: &[u8], pos: &mut usize, line_no: &mut u64, last: bool) -> Result<Option<Record>, String> {
-    let (head_end, seq_at) = loop {
-        match line_at(data, *pos, last) {
-            None => return Ok(None),
-            Some((end, next)) => {
-                if end > *pos {
-                    break (end, next);
-                }
-                *pos = next;
-                *line_no += 1;
-            }
+    let step = fastq::next_record(data, *pos, last);
+    *pos = step.next;
+    *line_no += step.lines as u64;
+    match step.outcome {
+        Outcome::Read(head, seq, qual) => Ok(Some(Record { head: head, seq: seq, qual: qual })),
+        Outcome::Nothing => Ok(None),
+        Outcome::BadId => Err(format!("ID line didn't start with '@' at line {}", *line_no + 1)),
+        Outcome::BadMid(mid) => {
+            let text = String::from_utf8(data[mid.0..mid.1].to_vec()).unwrap_or(String::new());
+            Err(format!("Midline '{}' didn't start with '+' at {}", text, *line_no + 3))
         }
-    };
-    if data[*pos] != b'@' {
-        return Err(format!("ID line didn't start with '@' at line {}", *line_no + 1));
-    }
-    let (seq_end, mid_at) = match line_at(data, seq_at, last) {
-        Some(x) => x,
-        None => return cut_record(last),
-    };
-    let (mid_end, qual_at) = match line_at(data, mid_at, last) {
-        Some(x) => x,
-        None => return cut_record(last),
-    };
-    if mid_end == mid_at || data[mid_at] != b'+' {
-        let mid_s = String::from_utf8(data[mid_at..mid_end].to_vec()).unwrap_or(String::new());
-        return Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, *line_no + 3));
-    }
-    let (qual_end, next) = match line_at(data, qual_at, last) {
-        Some(x) => x,
-        None => return cut_record(last),
-    };
-    let head_at = *pos;
-    *pos = next;
-    *line_no += 4;
-    Ok(Some(Record { head: (head_at, head_end), seq: (seq_at, seq_end), qual: (qual_at, qual_end) }))
-}
-
-fn cut_record(last: bool) -> Result<Option<Record>, String> {
-    if last {
-        Err(String::from(TRUNC_MSG))
-    } else {
-        Ok(None)
+        Outcome::Cut => Err(String::from(TRUNC_MSG)),
     }
 }
 
@@ -2693,9 +2618,110 @@ fn parse_into(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, dup_len: 
 const READ_SIZE: usize = 4 * 1024 * 1024;
 const READ_ERR: &str = "I/O error reading input file";
 
+/// Where a file's text comes from. Both start with the bytes that were read to tell which it is.
+enum Source {
+    Plain(Vec<u8>, std::fs::File),
+    Gzip(gzip::Reader<std::fs::File>),
+}
+
+impl Source {
+    fn new(file: std::fs::File, start: Vec<u8>, is_gz: bool) -> Source {
+        if is_gz { Source::Gzip(gzip::Reader::new(file, start)) } else { Source::Plain(start, file) }
+    }
+
+    /// 0 is the end. `out` has room for the start.
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        match self {
+            Source::Plain(start, file) => {
+                let n = start.len();
+                if n > 0 {
+                    out[..n].copy_from_slice(start.as_slice());
+                    start.clear();
+                    return Ok(n);
+                }
+                file.read(out).map_err(|_| String::from(READ_ERR))
+            }
+            Source::Gzip(reader) => reader.read(out),
+        }
+    }
+}
+
+/// A source that is read, or read and decoded, by the caller or by a thread of its own.
+enum Input {
+    Direct(Source),
+    Ahead(ReadAhead),
+}
+
+impl Input {
+    /// Adds the next text to `buf`. 0 is the end.
+    fn append(&mut self, buf: &mut Vec<u8>) -> Result<usize, String> {
+        match self {
+            Input::Direct(source) => {
+                let old = buf.len();
+                buf.resize(old + READ_SIZE, 0);
+                let n = source.read(&mut buf[old..])?;
+                buf.truncate(old + n);
+                Ok(n)
+            }
+            Input::Ahead(blocks) => blocks.append(buf),
+        }
+    }
+}
+
+/// Dropping it closes both channels, which ends the thread.
+struct ReadAhead {
+    blocks: std::sync::mpsc::Receiver<Result<(Vec<u8>, usize), String>>,
+    used: std::sync::mpsc::SyncSender<Vec<u8>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReadAhead {
+    fn new(mut source: Source) -> ReadAhead {
+        let size = match &source {
+            Source::Plain(_, _) => READ_SIZE,
+            // What is decoded should stay in the cache until it is used.
+            Source::Gzip(_) => READ_SIZE / 4,
+        };
+        let (tx, blocks) = std::sync::mpsc::sync_channel::<Result<(Vec<u8>, usize), String>>(5);
+        let (used, free) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        for _ in 0..6 {
+            let _ = used.send(vec![0u8; size]);
+        }
+        let thread = std::thread::spawn(move || {
+            while let Ok(mut buf) = free.recv() {
+                let got = match source.read(buf.as_mut_slice()) {
+                    Ok(0) => break,
+                    Ok(n) => Ok((buf, n)),
+                    Err(e) => Err(e),
+                };
+                let failed = got.is_err();
+                if tx.send(got).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        ReadAhead { blocks: blocks, used: used, thread: Some(thread) }
+    }
+
+    fn append(&mut self, buf: &mut Vec<u8>) -> Result<usize, String> {
+        if let Ok(got) = self.blocks.recv() {
+            let (block, n) = got?;
+            buf.extend_from_slice(&block[..n]);
+            let _ = self.used.send(block);
+            return Ok(n);
+        }
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                return Err(String::from("input reader thread panicked"));
+            }
+        }
+        Ok(0)
+    }
+}
+
 /// Cuts a file into chunks of whole records.
 struct ChunkReader {
-    file: std::fs::File,
+    input: Input,
     buf: Vec<u8>,
     line_no: u64,
     target: usize,
@@ -2703,9 +2729,9 @@ struct ChunkReader {
 }
 
 impl ChunkReader {
-    fn new(file: std::fs::File, target: usize) -> ChunkReader {
+    fn new(input: Input, target: usize) -> ChunkReader {
         ChunkReader {
-            file: file,
+            input: input,
             buf: Vec::with_capacity(target + READ_SIZE),
             line_no: 0,
             target: target,
@@ -2726,15 +2752,7 @@ impl ChunkReader {
             if pos >= self.target || self.eof {
                 break;
             }
-            let old = self.buf.len();
-            self.buf.resize(old + READ_SIZE, 0);
-            match self.file.read(&mut self.buf[old..]) {
-                Ok(n) => {
-                    self.buf.truncate(old + n);
-                    self.eof = n == 0;
-                }
-                Err(_) => return Err(String::from(READ_ERR)),
-            }
+            self.eof = self.input.append(&mut self.buf)? == 0;
         }
         if pos == 0 {
             return Ok(None);
@@ -2895,6 +2913,13 @@ fn merge_sidecar_into(fin: &mut Stats, side: &mut Stats) {
     fin.kmer_lookup = std::mem::take(&mut side.kmer_lookup);
 }
 
+fn file_size(path: &str) -> u64 {
+    match fs::metadata(path) {
+        Ok(md) => md.len(),
+        Err(_) => 0,
+    }
+}
+
 fn is_regular_file(path: &str) -> bool {
     match fs::metadata(path) {
         Ok(md) => md.is_file(),
@@ -2902,15 +2927,15 @@ fn is_regular_file(path: &str) -> bool {
     }
 }
 
-fn is_long_read_file(path: &str) -> bool {
-    let mut f = match fs::File::open(path) {
-        Ok(x) => x,
+fn is_long_read_file(path: &str, is_gz: bool) -> bool {
+    let mut source = match fs::File::open(path) {
+        Ok(f) => Source::new(f, Vec::new(), is_gz),
         Err(_) => return false,
     };
     let mut buf = vec![0u8; 1024 * 1024];
     let mut n = 0usize;
     while n < buf.len() {
-        match f.read(&mut buf[n..]) {
+        match source.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(k) => n += k,
             Err(_) => return false,
@@ -2965,256 +2990,157 @@ fn drain_gc_results(
     }
 }
 
-fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, limits: &Limits, kmers_on: bool, dup_len: usize, casava_filter: bool, min_filter: u64, max_filter: u64, threads: usize) -> Result<Stats, String> {
-    let size = match fs::metadata(path) {
-        Ok(md) => md.len() as usize,
-        Err(_) => 0,
-    };
-    if threads >= 2 && size >= 1024 * 1024 {
-        if threads == 2 && is_long_read_file(path) {
-            let mut wst = new_stats_with_adapters(adapter_defs);
-            wst.limits = clone_limits(limits);
+fn run_chunk_parallel_stats(input: Input, adapter_defs: &Vec<(String, Vec<u8>)>, limits: &Limits, kmers_on: bool, dup_len: usize, casava_filter: bool, min_filter: u64, max_filter: u64, threads: usize) -> Result<Stats, String> {
+    let mut reader = ChunkReader::new(input, 16 * 1024 * 1024);
+    let chunk_workers = if threads > 1 { threads - 1 } else { 1 };
+    let (side_tx, side_rx) = std::sync::mpsc::sync_channel::<(Arc<Vec<u8>>, u64)>(2);
+    let ad_s = clone_adapters(adapter_defs);
+    let lim_s = clone_limits(limits);
+    let side_h = std::thread::spawn(move || -> (Stats, Result<(), String>) {
+        let mut sst = new_stats_with_adapters(&ad_s);
+        sst.limits = lim_s;
+        sst.min_filter = min_filter;
+        sst.max_filter = max_filter;
+        let mut res: Result<(), String> = Ok(());
+        loop {
+            match side_rx.recv() {
+                Ok(job) => {
+                    let buf = job.0;
+                    let base_line = job.1;
+                    match parse_into(&mut sst, buf.as_slice(), 8 | 16, kmers_on, dup_len, casava_filter, base_line) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            res = Err(e);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (sst, res)
+    });
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Vec<u64>)>();
+    let mut job_txs: Vec<std::sync::mpsc::SyncSender<(usize, Arc<Vec<u8>>, u64)>> = Vec::new();
+    let mut worker_handles: Vec<std::thread::JoinHandle<Result<Stats, String>>> = Vec::new();
+    for _wi in 0..chunk_workers {
+        let (jtx, jrx) = std::sync::mpsc::sync_channel::<(usize, Arc<Vec<u8>>, u64)>(2);
+        let ad = clone_adapters(adapter_defs);
+        let lim = clone_limits(limits);
+        let rtx = res_tx.clone();
+        let h = std::thread::spawn(move || -> Result<Stats, String> {
+            let mut wst = new_stats_with_adapters(&ad);
+            wst.limits = lim;
             wst.min_filter = min_filter;
             wst.max_filter = max_filter;
-            let f = match fs::File::open(path) {
-                Ok(x) => x,
-                Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
-            };
-            parse_stream_file(&mut wst, f, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
-            return Ok(wst);
-        }
-        let f = match fs::File::open(path) {
-            Ok(x) => x,
-            Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
-        };
-        let mut reader = ChunkReader::new(f, 16 * 1024 * 1024);
-        let chunk_workers = if threads > 1 { threads - 1 } else { 1 };
-        let (side_tx, side_rx) = std::sync::mpsc::sync_channel::<(Arc<Vec<u8>>, u64)>(2);
-        let ad_s = clone_adapters(adapter_defs);
-        let lim_s = clone_limits(limits);
-        let side_h = std::thread::spawn(move || -> (Stats, Result<(), String>) {
-            let mut sst = new_stats_with_adapters(&ad_s);
-            sst.limits = lim_s;
-            sst.min_filter = min_filter;
-            sst.max_filter = max_filter;
-            let mut res: Result<(), String> = Ok(());
             loop {
-                match side_rx.recv() {
+                match jrx.recv() {
                     Ok(job) => {
-                        let buf = job.0;
-                        let base_line = job.1;
-                        match parse_into(&mut sst, buf.as_slice(), 8 | 16, kmers_on, dup_len, casava_filter, base_line) {
-                            Ok(()) => {}
-                            Err(e) => {
-                                res = Err(e);
-                            }
+                        let idx = job.0;
+                        let buf = job.1;
+                        let base_line = job.2;
+                        parse_into(&mut wst, buf.as_slice(), 32, kmers_on, dup_len, casava_filter, base_line)?;
+                        let gc = std::mem::take(&mut wst.gc_pairs);
+                        if rtx.send((idx, gc)).is_err() {
+                            break;
                         }
                     }
                     Err(_) => break,
                 }
             }
-            (sst, res)
+            flush_vbase(&mut wst);
+            Ok(wst)
         });
-        let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Vec<u64>)>();
-        let mut job_txs: Vec<std::sync::mpsc::SyncSender<(usize, Arc<Vec<u8>>, u64)>> = Vec::new();
-        let mut worker_handles: Vec<std::thread::JoinHandle<Result<Stats, String>>> = Vec::new();
-        for _wi in 0..chunk_workers {
-            let (jtx, jrx) = std::sync::mpsc::sync_channel::<(usize, Arc<Vec<u8>>, u64)>(2);
-            let ad = clone_adapters(adapter_defs);
-            let lim = clone_limits(limits);
-            let rtx = res_tx.clone();
-            let h = std::thread::spawn(move || -> Result<Stats, String> {
-                let mut wst = new_stats_with_adapters(&ad);
-                wst.limits = lim;
-                wst.min_filter = min_filter;
-                wst.max_filter = max_filter;
-                loop {
-                    match jrx.recv() {
-                        Ok(job) => {
-                            let idx = job.0;
-                            let buf = job.1;
-                            let base_line = job.2;
-                            parse_into(&mut wst, buf.as_slice(), 32, kmers_on, dup_len, casava_filter, base_line)?;
-                            let gc = std::mem::take(&mut wst.gc_pairs);
-                            if rtx.send((idx, gc)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                flush_vbase(&mut wst);
-                Ok(wst)
-            });
-            job_txs.push(jtx);
-            worker_handles.push(h);
-        }
-        drop(res_tx);
-        let mut fin = new_stats_with_adapters(adapter_defs);
-        fin.limits = clone_limits(limits);
-        fin.min_filter = min_filter;
-        fin.max_filter = max_filter;
-        let mut pending_gc: Vec<(usize, Vec<u64>)> = Vec::new();
-        let mut next_gc = 0usize;
-        let mut chunk_idx = 0usize;
-        let mut rr = 0usize;
-        let mut failure: Option<String> = None;
-        loop {
-            match reader.next_chunk() {
-                Ok(None) => break,
-                Err(e) => {
-                    // The chunks before are valid, so this is the first error of the file.
-                    failure = Some(e);
+        job_txs.push(jtx);
+        worker_handles.push(h);
+    }
+    drop(res_tx);
+    let mut fin = new_stats_with_adapters(adapter_defs);
+    fin.limits = clone_limits(limits);
+    fin.min_filter = min_filter;
+    fin.max_filter = max_filter;
+    let mut pending_gc: Vec<(usize, Vec<u64>)> = Vec::new();
+    let mut next_gc = 0usize;
+    let mut chunk_idx = 0usize;
+    let mut rr = 0usize;
+    let mut failure: Option<String> = None;
+    loop {
+        match reader.next_chunk() {
+            Ok(None) => break,
+            Err(e) => {
+                // The chunks before are valid, so this is the first error of the file.
+                failure = Some(e);
+                break;
+            }
+            Ok(Some((chunk, start_line))) => {
+                let arc = Arc::new(chunk);
+                if side_tx.send((arc.clone(), start_line)).is_err() {
+                    failure = Some(String::from("sidecar worker closed unexpectedly"));
                     break;
                 }
-                Ok(Some((chunk, start_line))) => {
-                    let arc = Arc::new(chunk);
-                    if side_tx.send((arc.clone(), start_line)).is_err() {
-                        failure = Some(String::from("sidecar worker closed unexpectedly"));
-                        break;
-                    }
-                    if job_txs[rr].send((chunk_idx, arc, start_line)).is_err() {
-                        failure = Some(String::from("chunk worker closed unexpectedly"));
-                        break;
-                    }
-                    rr += 1;
-                    if rr >= chunk_workers {
-                        rr = 0;
-                    }
-                    chunk_idx += 1;
-                    drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc);
+                if job_txs[rr].send((chunk_idx, arc, start_line)).is_err() {
+                    failure = Some(String::from("chunk worker closed unexpectedly"));
+                    break;
                 }
-            }
-        }
-        drop(side_tx);
-        while job_txs.len() > 0 {
-            let tx = job_txs.remove(0);
-            drop(tx);
-        }
-        let side_join = side_h.join();
-        let mut worker_stats: Vec<Stats> = Vec::new();
-        while worker_handles.len() > 0 {
-            let h = worker_handles.remove(0);
-            match h.join() {
-                Ok(Ok(w)) => worker_stats.push(w),
-                Ok(Err(e)) => failure = Some(e),
-                Err(_) => failure = Some(String::from("chunk worker panicked")),
-            }
-        }
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc);
-        while worker_stats.len() > 0 {
-            let mut w = worker_stats.remove(0);
-            merge_chunk_into(&mut fin, &mut w);
-        }
-        match side_join {
-            Ok(mut pair) => match pair.1 {
-                Ok(()) => {
-                    merge_sidecar_into(&mut fin, &mut pair.0);
-                    return Ok(fin);
+                rr += 1;
+                if rr >= chunk_workers {
+                    rr = 0;
                 }
-                Err(e) => return Err(e),
-            },
-            Err(_) => return Err(String::from("sidecar worker panicked")),
+                chunk_idx += 1;
+                drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc);
+            }
         }
     }
-    let mut wst = new_stats_with_adapters(adapter_defs);
-    wst.limits = clone_limits(limits);
-    wst.min_filter = min_filter;
-    wst.max_filter = max_filter;
-    let f = match fs::File::open(path) {
-        Ok(x) => x,
-        Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
-    };
-    parse_stream_file(&mut wst, f, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
-    Ok(wst)
+    drop(side_tx);
+    while job_txs.len() > 0 {
+        let tx = job_txs.remove(0);
+        drop(tx);
+    }
+    let side_join = side_h.join();
+    let mut worker_stats: Vec<Stats> = Vec::new();
+    while worker_handles.len() > 0 {
+        let h = worker_handles.remove(0);
+        match h.join() {
+            Ok(Ok(w)) => worker_stats.push(w),
+            Ok(Err(e)) => failure = Some(e),
+            Err(_) => failure = Some(String::from("chunk worker panicked")),
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc);
+    while worker_stats.len() > 0 {
+        let mut w = worker_stats.remove(0);
+        merge_chunk_into(&mut fin, &mut w);
+    }
+    match side_join {
+        Ok(mut pair) => match pair.1 {
+            Ok(()) => {
+                merge_sidecar_into(&mut fin, &mut pair.0);
+                return Ok(fin);
+            }
+            Err(e) => return Err(e),
+        },
+        Err(_) => return Err(String::from("sidecar worker panicked")),
+    }
 }
 
-fn parse_stream_rx(st: &mut Stats, rx: std::sync::mpsc::Receiver<(Vec<u8>, usize)>, free_tx: std::sync::mpsc::SyncSender<Vec<u8>>, prefix: Vec<u8>, groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
-    let mut buffer: Vec<u8> = prefix;
+fn parse_stream(st: &mut Stats, source: Source, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
+    let mut input = ReadAhead::new(source);
+    let mut buffer: Vec<u8> = Vec::new();
     let mut line_no: u64 = 0;
     let mut eof = false;
     loop {
         let mut pos = 0usize;
-        // An error returns and so closes both channels, which ends a reader blocked on them.
         while let Some(rec) = next_record(buffer.as_slice(), &mut pos, &mut line_no, eof)? {
-            add_record(st, buffer.as_slice(), &rec, groups, kmers_on, dup_len, casava_filter);
+            add_record(st, buffer.as_slice(), &rec, 0, kmers_on, dup_len, casava_filter);
         }
         if eof {
             return Ok(());
         }
         let rest = buffer[pos..].to_vec();
         buffer = rest;
-        match rx.recv() {
-            Ok(pair) => {
-                buffer.extend_from_slice(&pair.0[0..pair.1]);
-                let _ = free_tx.send(pair.0);
-            }
-            Err(_) => {
-                eof = true;
-            }
-        }
-    }
-}
-
-
-fn parse_stream_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(5);
-    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    for _ in 0..6 {
-        let _ = free_tx.send(vec![0u8; 4 * 1024 * 1024]);
-    }
-    let reader = std::thread::spawn(move || -> Result<(), String> {
-        let mut f = file;
-        loop {
-            let mut buf = match free_rx.recv() {
-                Ok(b) => b,
-                Err(_) => break,
-            };
-            match f.read(buf.as_mut_slice()) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if tx.send((buf, n)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => return Err(String::from(READ_ERR)),
-            }
-        }
-        Ok(())
-    });
-    let res = parse_stream_rx(st, rx, free_tx, prefix, groups, kmers_on, dup_len, casava_filter);
-    let joined = reader.join();
-    let rerr: Option<String> = match joined {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e),
-        Err(_) => Some(String::from("input reader thread panicked")),
-    };
-    match rerr {
-        Some(e) => Err(e),
-        None => res,
-    }
-}
-
-/// Streaming gzip path: a decoder thread emits decompressed chunks to the same
-/// FASTQ streaming parser; memory is bounded and decode overlaps parsing.
-fn parse_stream_gzip_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(4);
-    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    drop(free_rx);
-    let decoder = std::thread::spawn(move || gzip::decode_file_to_sender(file, prefix, tx));
-    let res = parse_stream_rx(st, rx, free_tx, Vec::new(), 0, kmers_on, dup_len, casava_filter);
-    let joined = decoder.join();
-    match res {
-        // Bad gzip data also cuts the text off, so it is the cause to name.
-        Err(e) if e != TRUNC_MSG => Err(e),
-        res => match joined {
-            Ok(Ok(())) => res,
-            Ok(Err(msg)) => Err(msg),
-            Err(_) => Err(String::from("gzip decoder thread panicked")),
-        },
+        eof = input.append(&mut buffer)? == 0;
     }
 }
 
@@ -4508,43 +4434,28 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
             }
             let magic_gz = n_magic == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
             let is_gz = ends_with_gz(path) || ends_with_gz(pdisplay.as_str()) || magic_gz;
-            if !is_gz && opts.single_stats_parallel && files.len() == 1 && !is_stdin && is_regular_file(path) {
-                match run_chunk_parallel_stats(path, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.min_length as u64, opts.max_length as u64, opts.threads) {
-                    Ok(merged) => {
-                        st = merged;
-                    }
-                    Err(msg) => {
-                        eprintln!("Failed to process file {}", display_name);
-                        eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
-                        return 1;
-                    }
-                }
-            } else if is_gz {
-                let mut prefix: Vec<u8> = Vec::new();
-                for i in 0..n_magic {
-                    prefix.push(magic[i]);
-                }
-                match parse_stream_gzip_file(&mut st, f, prefix, do_kmers, opts.dup_length, casava_filter) {
-                    Ok(_) => {}
-                    Err(msg) => {
-                        eprintln!("Failed to process file {}", display_name);
-                        eprintln!("{}", msg);
-                        return 1;
-                    }
-                }
+            let source = Source::new(f, magic[..n_magic].to_vec(), is_gz);
+            let in_chunks = opts.single_stats_parallel
+                && files.len() == 1
+                && is_regular_file(path)
+                && file_size(path) >= 1024 * 1024
+                && !(opts.threads == 2 && is_long_read_file(path, is_gz));
+            let res = if in_chunks {
+                // Decoding takes too long to do between cutting chunks.
+                let input = if is_gz { Input::Ahead(ReadAhead::new(source)) } else { Input::Direct(source) };
+                run_chunk_parallel_stats(input, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.min_length as u64, opts.max_length as u64, opts.threads)
+                    .map(|merged| st = merged)
             } else {
-                let mut prefix: Vec<u8> = Vec::new();
-                for i in 0..n_magic {
-                    prefix.push(magic[i]);
+                parse_stream(&mut st, source, do_kmers, opts.dup_length, casava_filter)
+            };
+            if let Err(msg) = res {
+                eprintln!("Failed to process file {}", display_name);
+                if is_gz {
+                    eprintln!("{}", msg);
+                } else {
+                    eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
                 }
-                match parse_stream_file(&mut st, f, prefix, 0, do_kmers, opts.dup_length, casava_filter) {
-                    Ok(_) => {}
-                    Err(msg) => {
-                        eprintln!("Failed to process file {}", display_name);
-                        eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
-                        return 1;
-                    }
-                }
+                return 1;
             }
         }
     }

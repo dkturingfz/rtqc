@@ -1,0 +1,561 @@
+-- rtqc — facts about the FASTQ rule (specs/Fastq.antt), and what they make of the code in src/fastq.rt.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Fastq ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Numbers.Simd use bitmask
+from Rattle.rtqc.specs.Fastq use
+    IsLine, Seen, after, after-head, bad-id, bad-mid, cut, fourth, in-front, line-length, lines, next, nothing,
+    raw-lines, read, seen, skipped, slice, starts-with, strip
+from Rattle.rtqc.types use fastq-Line as Line, fastq-Outcome as Outcome
+use Rattle.rtqc.crate.needs as needs
+from native.Bool use eqb
+from native.List use drop, drop-drop, drop-length, drop_of_length-le, get_elem?, length, length-drop, length-take_of_le, replicate, take, take-take, take_of_length-le
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_drop, at_take
+from native.Bits use two-pow-pos
+from native.Nat use div-add-mod, mul-pos, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, map-append, zip_with, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ───────────────────────── Finding the end of a line ─────────────────────────
+
+pub line-length-le : (text : List ℕ) → line-length text ≤ length text
+line-length-le [] = omega
+line-length-le (x ∷ text) = grind_qf (line-length-le text)
+
+-- No lane is set
+pub clear : (n : ℕ) (text : List ℕ)
+    → n ≤ length text
+    → bitmask (zip_with eqb (take n text) (replicate n 10)) ≡ 0
+    → line-length text ≡ n + line-length (drop n text)
+unfolding zip_with replicate
+clear zero text _ _ = omega
+clear (suc n) [] fits _ = absurd omega
+clear (suc n) (x ∷ text) fits none = grind_qf (clear n text)
+
+-- The first lane that is set
+hit-at : (n place odd : ℕ) (text : List ℕ)
+    → bitmask (zip_with eqb (take n text) (replicate n 10)) ≡ 2 ^ place * odd
+    → odd % 2 ≡ 1
+    → line-length text ≡ place
+unfolding zip_with replicate
+hit-at zero place odd text is one =
+    absurd (omega (is, one, mul-pos {m = 2 ^ place} {n = odd} (two-pow-pos place) omega))
+hit-at (suc n) place odd [] is one =
+    absurd (omega (is, one, mul-pos {m = 2 ^ place} {n = odd} (two-pow-pos place) omega))
+hit-at (suc n) zero odd (x ∷ text) is one = grind_qf
+hit-at (suc n) (suc place) odd (x ∷ text) is one =
+    let twice : 2 ^ suc place * odd ≡ 2 * (2 ^ place * odd) = omega (pow-suc 2 place) in
+    grind_qf (hit-at n place odd text, twice)
+
+pub hit : (n place : ℕ) (text : List ℕ)
+    → bitmask (zip_with eqb (take n text) (replicate n 10)) % 2 ^ place ≡ 0
+    → bitmask (zip_with eqb (take n text) (replicate n 10)) / 2 ^ place % 2 ≡ 1
+    → line-length text ≡ place
+hit n place text zeros one =
+    let mask = bitmask (zip_with eqb (take n text) (replicate n 10)) in
+    hit-at n place (mask / 2 ^ place) text
+      (omega only (zeros, div-add-mod mask (2 ^ place))) one
+
+-- ───────────────────────── The first line ─────────────────────────
+
+pub with-newline : (last : Bool) (text : List ℕ)
+    → line-length text < length text
+    → raw-lines last text ≡ take (line-length text) text ∷ raw-lines last (drop (suc (line-length text)) text)
+with-newline last [] short = absurd omega
+with-newline last (x ∷ text) short = grind_qf (with-newline last text)
+
+pub without-newline : (last : Bool) (text : List ℕ)
+    → line-length text ≡ length text
+    → raw-lines last text ≡ cond last (cond (eqb (length text) 0) [] (text ∷ [])) []
+without-newline last [] all = grind_qf
+without-newline last (x ∷ text) all = grind_qf (without-newline last text)
+
+pub strip-last : (line : List ℕ) (n x : ℕ)
+    → length line ≡ suc n
+    → get_elem? line n ≡ some x
+    → strip line ≡ cond (eqb x 13) (take n line) line
+strip-last [] n x long is = absurd omega
+strip-last (y ∷ []) zero x long is = grind_qf
+strip-last (y ∷ []) (suc n) x long is = absurd omega
+strip-last (y ∷ z ∷ line) zero x long is = absurd omega
+strip-last (y ∷ z ∷ line) (suc n) x long is = grind_qf (strip-last (z ∷ line) n x omega is)
+
+-- ───────────────────────── What the code finds ─────────────────────────
+
+pub slice-cons : (text : List ℕ) (start end x : ℕ)
+    → start < end
+    → get_elem? text start ≡ some x
+    → slice text (start, end) ≡ x ∷ take (end - suc start) (drop (start + 1) text)
+slice-cons text start end x before is =
+    let more : end - start ≡ suc (end - suc start) = omega in
+    ap (λ n. take n (drop start text)) more ∙ ap (take (suc (end - suc start))) (drop_next text start is)
+
+pub slice-none : (text : List ℕ) (start end : ℕ) → end ≤ start → slice text (start, end) ≡ []
+slice-none text start end order =
+    let none : end - start ≡ 0 = omega in
+    ap (λ n. take n (drop start text)) none
+
+pub is-line : (last : Bool) (text : List ℕ) (start end newline : ℕ)
+    → newline ≡ start + line-length (drop start text)
+    → newline < length text
+    → (start ≤ end) × (end ≤ newline)
+    → slice text (start, end) ≡ strip (slice text (start, newline))
+    → IsLine last text start end (newline + 1)
+is-line last text start end newline found inside order same = record {
+  first =
+    let t = drop start text in
+    let short : line-length t < length t = omega (found, inside, length-drop start text) in
+    ap (map strip) (with-newline last t short)
+    ∙ ap₂ ◌∷◌ (ap (λ n. strip (take n t)) omega ∙ sym same)
+        (ap (lines last) (drop-drop (suc (line-length t)) start text ∙ ap (λ n. drop n text) omega));
+  moves = sym (drop-drop (suc (line-length (drop start text))) start text ∙ ap (λ n. drop n text) omega);
+  order = (order.0, omega order, omega order, omega);
+}
+
+pub is-last-line : (text : List ℕ) (start end newline : ℕ)
+    → newline ≡ start + line-length (drop start text)
+    → start < length text
+    → length text ≤ newline
+    → (start ≤ end) × (end ≤ newline)
+    → slice text (start, end) ≡ strip (slice text (start, newline))
+    → IsLine true text start end newline
+is-last-line text start end newline found inside all order same = record {
+  first =
+    let t = drop start text in
+    let whole : line-length t ≡ length t = omega (found, all, line-length-le t, length-drop start text) in
+    let some : eqb (length t) 0 ≡ false = grind_qf (length-drop start text) in
+    ap (map strip) (without-newline true t whole ∙ ap (λ b. cond b [] (t ∷ [])) some)
+    ∙ ap₂ ◌∷◌ (ap strip (sym (take_of_length-le t omega)) ∙ sym same)
+        (ap (lines true) (sym (drop_of_length-le text all)));
+  moves =
+    let t = drop start text in
+    drop_of_length-le text all
+    ∙ sym (drop_of_length-le t {i = suc (line-length t)} (omega (found, all, length-drop start text)));
+  order =
+    let whole = line-length-le (drop start text) in
+    (order.0, order.1, omega, omega (length-drop start text));
+}
+
+-- ───────────────────────── Records ─────────────────────────
+
+pub id-wrong : (last : Bool) (line : List ℕ) (rest : List (List ℕ)) (c : ℕ) (more : List ℕ)
+    → line ≡ c ∷ more
+    → c ≢ 64
+    → next last (line ∷ rest) ≡ (0, bad-id)
+id-wrong last line rest c more is wrong =
+    let test : eqb c 64 ≡ false = grind_qf only wrong in
+    ap (λ l. next last (l ∷ rest)) is ∙ ap (λ b. cond b (after-head last (c ∷ more) rest) (0, bad-id)) test
+
+pub id-right : (last : Bool) (line : List ℕ) (rest : List (List ℕ)) (c : ℕ) (more : List ℕ)
+    → line ≡ c ∷ more
+    → c ≡ 64
+    → next last (line ∷ rest) ≡ after-head last line rest
+id-right last line rest c more is right =
+    let test : eqb c 64 ≡ true = grind_qf only right in
+    ap (λ l. next last (l ∷ rest)) is
+    ∙ ap (λ b. cond b (after-head last (c ∷ more) rest) (0, bad-id)) test
+    ∙ ap (λ l. after-head last l rest) (sym is)
+
+pub cut-seen : (last : Bool) (text : List ℕ) (outcome : Outcome)
+    → outcome ≡ cond last Outcome.Cut Outcome.Nothing
+    → ◌≡◌ {A = ℕ × Seen} (0, cond last cut nothing) (0, seen text outcome)
+cut-seen true text outcome is = ap (λ o. (0, seen text o)) (sym is)
+cut-seen false text outcome is = ap (λ o. (0, seen text o)) (sym is)
+
+-- After a good first line, the lines that follow decide
+after-id : (last : Bool) (text : List ℕ) (at end more c : ℕ)
+    → IsLine last text at end more
+    → at < end
+    → get_elem? text at ≡ some c
+    → c ≡ 64
+    → next last (lines last (drop at text)) ≡ after-head last (slice text (at, end)) (lines last (drop more text))
+after-id last text at end more c line before is right =
+    ap (next last) line.first ∙ id-right last _ _ c _ (slice-cons text at end c before is) right
+
+pub after-add : (n k : ℕ) (text : List ℕ) → after k (after n text) ≡ after (n + k) text
+after-add n zero text = ap (λ m. after m text) (let e : n ≡ n + 0 = omega in e)
+after-add n (suc k) text =
+    let step = λ (t : List ℕ). drop (suc (line-length t)) t in
+    ap step (after-add n k text) ∙ ap (λ m. after m text) (let e : suc (n + k) ≡ n + suc k = omega in e)
+
+skipped-twice : (n m : ℕ) (what : ℕ × Seen) → skipped n (skipped m what) ≡ skipped (n + m) what
+skipped-twice n m (used, seen) = ap (λ (k : ℕ). (k, seen)) (let e : n + (m + used) ≡ n + m + used = omega in e)
+
+-- ───────────────────────── The answers: find_newline, without_cr and line_at ─────────────────────────
+
+lanes : (text rest vector newlines : List ℕ) (mask : List Bool) (i bits : ℕ)
+    → bits ≡ bitmask mask
+    → mask ≡ zip_with eqb vector newlines
+    → vector ≡ take 32 rest
+    → rest ≡ drop i text
+    → newlines ≡ replicate 32 10
+    → bits ≡ bitmask (zip_with eqb (take 32 (drop i text)) (replicate 32 10))
+lanes text rest vector newlines mask i bits is compared loaded split splat =
+    is ∙ ap bitmask (compared ∙ ap₂ (zip_with eqb) (loaded ∙ ap (take 32) split) splat)
+
+pub fastq-find_newline-returns-then-bits-ne0 {𝓁} : needs.fastq-find_newline-returns-then-bits-ne0-goal {𝓁}
+fastq-find_newline-returns-then-bits-ne0 known =
+    let mask =
+      lanes known.args.text.now _ _ _ _ known.vectors.i _ known.to_bitmask-bits.ensures.bits known.simd_eq.ensures.value
+        known.from_slice.ensures.value known.split_at.ensures.rest known.splat.ensures.value in
+    let zeros = known.trailing_zeros.ensures.value in
+    let one = (zeros.below_one omega).1 in
+    let found =
+      hit 32 known.trailing_zeros.result (drop known.vectors.i known.args.text.now)
+        (subst (λ m. m % 2 ^ known.trailing_zeros.result ≡ 0) mask zeros.zeros)
+        (subst (λ m. m / 2 ^ known.trailing_zeros.result % 2 ≡ 1) mask one) in
+    omega (known.vectors.invariant.1, found)
+
+pub fastq-find_newline-vectors-preserved {𝓁} : needs.fastq-find_newline-vectors-preserved-goal {𝓁}
+fastq-find_newline-vectors-preserved known =
+    let text = known.args.text.now in
+    let at = known.vectors.i in
+    let mask =
+      lanes text _ _ _ _ at _ known.to_bitmask-bits.ensures.bits known.simd_eq.ensures.value
+        known.from_slice.ensures.value known.split_at.ensures.rest known.splat.ensures.value in
+    let fits : at + 32 ≤ length text = omega (known.vectors-test.is, known.len-len.ensures.value) in
+    let none =
+      clear 32 (drop at text) (omega (fits, length-drop at text)) (sym mask ∙ known.if-bits-ne0.is)
+      ∙ ap (λ l. 32 + line-length l) (drop-drop 32 at text) in
+    rw known.i.is (fits, omega (none, known.vectors.invariant.1))
+
+pub fastq-find_newline-tail-preserved {𝓁} : needs.fastq-find_newline-tail-preserved-goal {𝓁}
+fastq-find_newline-tail-preserved known =
+    let at = known.tail.i in
+    let test : eqb known.element-text.value 10 ≡ false = grind_qf only known.if-text-ne10.is in
+    let here =
+      ap line-length (drop_next known.args.text.now at known.element-text.is)
+      ∙ ap (λ b. cond b 0 (suc (line-length (drop (at + 1) known.args.text.now)))) test in
+    rw known.i.is (omega, omega (here, known.tail.invariant.1))
+
+pub fastq-find_newline-returns {𝓁} : needs.fastq-find_newline-returns-goal {𝓁}
+fastq-find_newline-returns known =
+    let text = known.args.text.now in
+    let at = known.tail.i in
+    let none : line-length (drop at text) ≡ 0 = elim known.not-then-i-len.branch [
+      | inl way ↦ ap line-length (drop_of_length-le text (omega (way.if-i-len.is, known.len-len.ensures.value)))
+      | inr way ↦
+          let test : eqb way.element-text.value 10 ≡ true = grind_qf only way.if-text-ne10.is in
+          ap line-length (drop_next text at way.element-text.is)
+          ∙ ap (λ b. cond b 0 (suc (line-length (drop (at + 1) text)))) test
+    ] in
+    omega (none, known.tail.invariant.1)
+
+cr-dropped : (text : List ℕ) (start end x : ℕ)
+    → start < end
+    → end ≤ length text
+    → get_elem? text (end - 1) ≡ some x
+    → strip (slice text (start, end)) ≡ cond (eqb x 13) (slice text (start, end - 1)) (slice text (start, end))
+cr-dropped text start end x before fits is =
+    let line = slice text (start, end) in
+    let n = end - 1 - start in
+    let long : length line ≡ suc n =
+      length-take_of_le (end - start) (drop start text) (omega (length-drop start text)) ∙ omega in
+    let found : get_elem? line n ≡ get_elem? text (end - 1) =
+      at_take (drop start text) (end - start) n omega
+      ∙ sym (at_drop (drop start text) n)
+      ∙ ap (λ l. get_elem? l 0) (drop-drop n start text ∙ ap (λ m. drop m text) (let e : start + n ≡ end - 1 = omega in e))
+      ∙ at_drop text (end - 1) in
+    let shorter : take n line ≡ slice text (start, end - 1) =
+      take-take n (end - start) (drop start text) ∙ ap (λ m. take m (drop start text)) grind_qf in
+    strip-last line n x long (found ∙ is) ∙ ap (λ l. cond (eqb x 13) l line) shorter
+
+pub fastq-without_cr-returns-clause-text {𝓁} : needs.fastq-without_cr-returns-clause-text-goal {𝓁}
+fastq-without_cr-returns-clause-text known =
+    let text = known.args.text.now in
+    let start = known.args.start in
+    let end = known.args.end in
+    let whole = slice text (start, end) in
+    let value = known.after-if-end-start.value in
+    let at = λ (n m : ℕ) (e : n ≡ m). ap (λ k. slice text (start, k)) e in
+    elim known.after-if-end-start.branch [
+      | inl way ↦
+          let test : eqb way.element-text.value 13 ≡ true = grind_qf only way.if-text-eq13.is in
+          at value (end - 1) way.value-is
+          ∙ sym (cr-dropped text start end _ way.if-end-start.is known.requires.1 way.element-text.is
+              ∙ ap (λ b. cond b (slice text (start, end - 1)) whole) test)
+      | inr way ↦ at value end way.value-is ∙ elim way.not-then-end-start.branch [
+          | inl none ↦
+              let empty = slice-none text start end none.if-end-start.is in
+              empty ∙ sym (ap strip empty)
+          | inr other ↦
+              let test : eqb other.element-text.value 13 ≡ false = grind_qf only other.if-text-eq13.is in
+              sym (cr-dropped text start end _ other.if-end-start.is known.requires.1 other.element-text.is
+                ∙ ap (λ b. cond b (slice text (start, end - 1)) whole) test)
+        ]
+    ]
+
+pub fastq-line_at-without_cr-requires {𝓁} : needs.fastq-line_at-without_cr-requires-goal {𝓁}
+fastq-line_at-without_cr-requires known =
+    let text = known.args.text.now in
+    let start = known.args.start in
+    omega (known.find_newline-newline.ensures.value, line-length-le (drop start text), length-drop start text,
+      known.if-start-len.is, known.len.ensures.value)
+
+pub fastq-line_at-returns-then-not-last-clause-none {𝓁} : needs.fastq-line_at-returns-then-not-last-clause-none-goal {𝓁}
+fastq-line_at-returns-then-not-last-clause-none known _ = 
+    let t = drop known.args.start known.args.text.now in
+    let whole : line-length t ≡ length t =
+      omega (known.find_newline-newline.ensures.value, known.if-newline-len.is, known.len-2.ensures.value,
+        line-length-le t, length-drop known.args.start known.args.text.now) in
+    ap (map strip) (without-newline known.args.last t whole
+      ∙ ap (λ b. cond b (cond (eqb (length t) 0) [] (t ∷ [])) []) known.if-not-last.is)
+
+pub fastq-line_at-returns-then-newline-len-clause-some {𝓁} : needs.fastq-line_at-returns-then-newline-len-clause-some-goal {𝓁}
+fastq-line_at-returns-then-newline-len-clause-some known line is = 
+    let text = known.args.text.now in
+    let start = known.args.start in
+    let found : IsLine true text start known.without_cr.result known.find_newline-newline.result =
+      is-last-line text start _ _ known.find_newline-newline.ensures.value
+        (omega (known.if-start-len.is, known.len.ensures.value))
+        (omega (known.if-newline-len.is, known.len-2.ensures.value))
+        known.without_cr.ensures.within known.without_cr.ensures.text in
+    subst (λ (l : Line). IsLine known.args.last text start l.end l.next) (cc only is)
+      (subst (λ b. IsLine b text start known.without_cr.result known.find_newline-newline.result)
+        (sym known.if-not-last.is) found)
+
+pub fastq-line_at-returns-clause-some {𝓁} : needs.fastq-line_at-returns-clause-some-goal {𝓁}
+fastq-line_at-returns-clause-some known line is = 
+    let text = known.args.text.now in
+    let start = known.args.start in
+    subst (λ (l : Line). IsLine known.args.last text start l.end l.next) (cc only is)
+      (is-line known.args.last text start _ _ known.find_newline-newline.ensures.value
+        (omega (known.if-newline-len.is, known.len-2.ensures.value))
+        known.without_cr-2.ensures.within known.without_cr-2.ensures.text)
+
+-- ───────────────────────── The answers: four_lines ─────────────────────────
+
+pub fastq-four_lines-in_bounds-text {𝓁} : needs.fastq-four_lines-in_bounds-text-goal {𝓁}
+fastq-four_lines-in_bounds-text known = omega (known.requires.line.order, known.requires.text)
+
+pub fastq-four_lines-in_bounds-text-2 {𝓁} : needs.fastq-four_lines-in_bounds-text-2-goal {𝓁}
+fastq-four_lines-in_bounds-text-2 known =
+    let mid = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    omega (mid.order)
+
+pub fastq-four_lines-returns-then-text-ne64-clause-follows {𝓁} : needs.fastq-four_lines-returns-then-text-ne64-clause-follows-goal {𝓁}
+fastq-four_lines-returns-then-text-ne64-clause-follows known =
+    ap (next known.args.last) known.requires.line.first
+    ∙ id-wrong known.args.last _ _ known.element-text.value _
+        (slice-cons known.args.text.now known.args.at known.args.head.end _ known.requires.text known.element-text.is)
+        known.if-text-ne64.is
+
+pub fastq-four_lines-returns-else-line_at-clause-follows {𝓁} : needs.fastq-four_lines-returns-else-line_at-clause-follows-goal {𝓁}
+fastq-four_lines-returns-else-line_at-clause-follows known =
+    let text = known.args.text.now in
+    let last = known.args.last in
+    let head = slice text (known.args.at, known.args.head.end) in
+    after-id last text _ _ _ _ known.requires.line known.requires.text known.element-text.is known.if-text-ne64.is
+    ∙ ap (after-head last head) (known.line_at-seq.ensures.none known.in-None.is)
+    ∙ cut-seen last text _ known.cut.ensures.value
+
+pub fastq-four_lines-returns-else-line_at-2-clause-follows {𝓁} : needs.fastq-four_lines-returns-else-line_at-2-clause-follows-goal {𝓁}
+fastq-four_lines-returns-else-line_at-2-clause-follows known =
+    let text = known.args.text.now in
+    let last = known.args.last in
+    let head = slice text (known.args.at, known.args.head.end) in
+    after-id last text _ _ _ _ known.requires.line known.requires.text known.element-text.is known.if-text-ne64.is
+    ∙ ap (after-head last head) (
+        let seq = known.line_at-seq.ensures.some _ known.in-Some.is in
+        seq.first ∙ ap (λ l. slice text (known.args.head.next, known.in-Some.field-0.end) ∷ l)
+          (known.line_at-mid.ensures.none known.in-None-line_at.is))
+    ∙ cut-seen last text _ known.cut-else-line_at.ensures.value
+
+-- Whether the third line starts with '+'
+plus : (text : List ℕ) (start end x : ℕ)
+    → start < end
+    → get_elem? text start ≡ some x
+    → x ≡ 43
+    → starts-with 43 (slice text (start, end)) ≡ true
+plus text start end x before is right =
+    ap (starts-with 43) (slice-cons text start end x before is) ∙ (let test : eqb x 43 ≡ true = grind_qf only right in test)
+
+no-plus : (text : List ℕ) (start end x : ℕ)
+    → start < end
+    → get_elem? text start ≡ some x
+    → x ≢ 43
+    → starts-with 43 (slice text (start, end)) ≡ false
+no-plus text start end x before is wrong =
+    ap (starts-with 43) (slice-cons text start end x before is) ∙ (let test : eqb x 43 ≡ false = grind_qf only wrong in test)
+
+pub fastq-four_lines-returns-then-text-ne43-clause-follows {𝓁} : needs.fastq-four_lines-returns-then-text-ne43-clause-follows-goal {𝓁}
+fastq-four_lines-returns-then-text-ne43-clause-follows known =
+    let text = known.args.text.now in
+    let last = known.args.last in
+    let head = slice text (known.args.at, known.args.head.end) in
+    let seq-line = known.line_at-seq.ensures.some _ known.in-Some.is in
+    let mid-line = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    let seq = slice text (known.args.head.next, known.in-Some.field-0.end) in
+    let mid = slice text (known.in-Some.field-0.next, known.in-Some-line_at.field-0.end) in
+    let rest = lines last (drop known.in-Some-line_at.field-0.next text) in
+    after-id last text _ _ _ _ known.requires.line known.requires.text known.element-text.is known.if-text-ne64.is
+    ∙ ap (after-head last head) (seq-line.first ∙ ap (λ l. seq ∷ l) mid-line.first)
+    ∙ ap (λ b. cond b (fourth last head seq rest) (0, bad-mid mid)) (elim known.after-if-end-next-2.branch [
+        | inl way ↦ ap (starts-with 43) (slice-none text _ _ (let e : known.in-Some-line_at.field-0.end ≤ known.in-Some.field-0.next = omega (way.if-end-next.is) in e))
+        | inr way ↦ no-plus text _ _ _ (omega (mid-line.order, way.if-end-next.is))
+            way.element-text-2.is way.if-text-ne43.is
+      ])
+
+pub fastq-four_lines-returns-else-line_at-3-clause-follows {𝓁} : needs.fastq-four_lines-returns-else-line_at-3-clause-follows-goal {𝓁}
+fastq-four_lines-returns-else-line_at-3-clause-follows known =
+    let text = known.args.text.now in
+    let last = known.args.last in
+    let head = slice text (known.args.at, known.args.head.end) in
+    let seq-line = known.line_at-seq.ensures.some _ known.in-Some.is in
+    let mid-line = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    let seq = slice text (known.args.head.next, known.in-Some.field-0.end) in
+    let mid = slice text (known.in-Some.field-0.next, known.in-Some-line_at.field-0.end) in
+    let rest = lines last (drop known.in-Some-line_at.field-0.next text) in
+    after-id last text _ _ _ _ known.requires.line known.requires.text known.element-text.is known.if-text-ne64.is
+    ∙ ap (after-head last head) (seq-line.first ∙ ap (λ l. seq ∷ l) mid-line.first)
+    ∙ ap (λ b. cond b (fourth last head seq rest) (0, bad-mid mid)) (plus text _ _ _ (omega (mid-line.order, known.if-end-next.is))
+        known.element-text-2.is known.if-text-ne43.is)
+    ∙ ap (fourth last head seq) (known.line_at-qual.ensures.none known.in-None-line_at-2.is)
+    ∙ cut-seen last text _ known.cut-else-line_at-2.ensures.value
+
+pub fastq-four_lines-returns-clause-follows {𝓁} : needs.fastq-four_lines-returns-clause-follows-goal {𝓁}
+fastq-four_lines-returns-clause-follows known =
+    let text = known.args.text.now in
+    let last = known.args.last in
+    let head = slice text (known.args.at, known.args.head.end) in
+    let seq-line = known.line_at-seq.ensures.some _ known.in-Some.is in
+    let mid-line = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    let seq = slice text (known.args.head.next, known.in-Some.field-0.end) in
+    let mid = slice text (known.in-Some.field-0.next, known.in-Some-line_at.field-0.end) in
+    let rest = lines last (drop known.in-Some-line_at.field-0.next text) in
+    after-id last text _ _ _ _ known.requires.line known.requires.text known.element-text.is known.if-text-ne64.is
+    ∙ ap (after-head last head) (seq-line.first ∙ ap (λ l. seq ∷ l) mid-line.first)
+    ∙ ap (λ b. cond b (fourth last head seq rest) (0, bad-mid mid)) (plus text _ _ _ (omega (mid-line.order, known.if-end-next.is))
+        known.element-text-2.is known.if-text-ne43.is)
+    ∙ ap (fourth last head seq) (known.line_at-qual.ensures.some _ known.in-Some-line_at-2.is).first
+
+pub fastq-four_lines-returns-then-text-ne64-clause-within {𝓁} : needs.fastq-four_lines-returns-then-text-ne64-clause-within-goal {𝓁}
+fastq-four_lines-returns-then-text-ne64-clause-within known = omega (known.requires.line.order, known.requires.text)
+
+pub fastq-four_lines-returns-else-line_at-clause-within {𝓁} : needs.fastq-four_lines-returns-else-line_at-clause-within-goal {𝓁}
+fastq-four_lines-returns-else-line_at-clause-within known = omega (known.requires.line.order, known.requires.text)
+
+pub fastq-four_lines-returns-else-line_at-2-clause-within {𝓁} : needs.fastq-four_lines-returns-else-line_at-2-clause-within-goal {𝓁}
+fastq-four_lines-returns-else-line_at-2-clause-within known = omega (known.requires.line.order, known.requires.text)
+
+pub fastq-four_lines-returns-then-text-ne43-clause-within {𝓁} : needs.fastq-four_lines-returns-then-text-ne43-clause-within-goal {𝓁}
+fastq-four_lines-returns-then-text-ne43-clause-within known = omega (known.requires.line.order, known.requires.text)
+
+pub fastq-four_lines-returns-else-line_at-3-clause-within {𝓁} : needs.fastq-four_lines-returns-else-line_at-3-clause-within-goal {𝓁}
+fastq-four_lines-returns-else-line_at-3-clause-within known = omega (known.requires.line.order, known.requires.text)
+
+pub fastq-four_lines-returns-then-text-ne43-clause-places {𝓁} : needs.fastq-four_lines-returns-then-text-ne43-clause-places-goal {𝓁}
+fastq-four_lines-returns-then-text-ne43-clause-places known =
+    let mid = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    (omega mid.order, omega mid.order)
+
+pub fastq-four_lines-returns-clause-moves {𝓁} : needs.fastq-four_lines-returns-clause-moves-goal {𝓁}
+fastq-four_lines-returns-clause-moves known =
+    let seq = known.line_at-seq.ensures.some _ known.in-Some.is in
+    let mid = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    let qual = known.line_at-qual.ensures.some _ known.in-Some-line_at-2.is in
+    qual.moves
+    ∙ ap (after 1) (mid.moves ∙ ap (after 1) (seq.moves ∙ ap (after 1) known.requires.line.moves))
+
+pub fastq-four_lines-returns-clause-within {𝓁} : needs.fastq-four_lines-returns-clause-within-goal {𝓁}
+fastq-four_lines-returns-clause-within known =
+    let seq = known.line_at-seq.ensures.some _ known.in-Some.is in
+    let mid = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    let qual = known.line_at-qual.ensures.some _ known.in-Some-line_at-2.is in
+    omega (known.requires.line.order, seq.order, mid.order, qual.order)
+
+pub fastq-four_lines-returns-clause-places {𝓁} : needs.fastq-four_lines-returns-clause-places-goal {𝓁}
+fastq-four_lines-returns-clause-places known =
+    let seq = known.line_at-seq.ensures.some _ known.in-Some.is in
+    let mid = known.line_at-mid.ensures.some _ known.in-Some-line_at.is in
+    let qual = known.line_at-qual.ensures.some _ known.in-Some-line_at-2.is in
+    let head = known.requires.line in
+    ((omega head.order, omega head.order), (omega seq.order, omega seq.order), (omega qual.order, omega qual.order))
+
+-- ───────────────────────── The answers: next_record ─────────────────────────
+
+pub fastq-next_record-returns-then-end-at-clause-moves {𝓁} : needs.fastq-next_record-returns-then-end-at-clause-moves-goal {𝓁}
+fastq-next_record-returns-then-end-at-clause-moves known =
+    let used = known.four_lines-step.result.lines in
+    known.four_lines-step.ensures.moves
+    ∙ ap (after used) known.blank.invariant.2
+    ∙ after-add known.blank.lines used (drop known.args.pos known.args.text.now)
+
+pub fastq-next_record-blank-preserved {𝓁} : needs.fastq-next_record-blank-preserved-goal {𝓁}
+fastq-next_record-blank-preserved known =
+    let text = known.args.text.now in
+    let last = known.args.last in
+    let line = known.line_at.ensures.some _ known.in-Some.is in
+    let (passed, bound, moved, same) = known.blank.invariant in
+    let count = known.lines.is in
+    let rest = lines last (drop known.in-Some.field-0.next text) in
+    ( omega (passed, count, line.order),
+      grind_qf (bound, line.order),
+      line.moves ∙ ap (after 1) moved ∙ ap (λ n. after n (drop known.args.pos text)) (let e : suc known.blank.lines ≡ known.lines.result = omega count in e),
+      same
+      ∙ ap (λ l. skipped known.blank.lines (next last l))
+          (line.first ∙ ap (λ l. l ∷ rest) (slice-none text _ _ known.if-end-at.is))
+      ∙ skipped-twice known.blank.lines 1 (next last rest)
+      ∙ ap (λ n. skipped n (next last rest)) (sym count) )
+
+pub fastq-next_record-blank-smaller {𝓁} : needs.fastq-next_record-blank-smaller-goal {𝓁}
+fastq-next_record-blank-smaller known =
+    omega ((known.line_at.ensures.some _ known.in-Some.is).order)
+
+-- ───────────────────────── Reading in parts ─────────────────────────
+-- What is found before the data ends stays true whatever follows, so it doesn't matter where a file is cut.
+
+raw-lines-grow : (last : Bool) (front back : List ℕ)
+    → (more : List (List ℕ)) × (raw-lines last (front ++ back) ≡ raw-lines false front ++ more)
+raw-lines-grow last [] back = (raw-lines last back, refl)
+raw-lines-grow last (x ∷ front) back =
+    let (more, same) = raw-lines-grow last front back in
+    grow (eqb x 10) (raw-lines false front) more same
+  where
+    grow : (newline : Bool) (known more : List (List ℕ))
+        → raw-lines last (front ++ back) ≡ known ++ more
+        → (all : List (List ℕ))
+          × (cond newline ([] ∷ raw-lines last (front ++ back)) (in-front last x (raw-lines last (front ++ back)))
+            ≡ cond newline ([] ∷ known) (in-front false x known) ++ all)
+    grow true known more same = (more, ap (λ l. [] ∷ l) same)
+    grow false [] more same = (in-front last x (raw-lines last (front ++ back)), refl)
+    grow false (line ∷ known) more same = (more, ap (in-front last x) same)
+
+next-grows : (last : Bool) (known more : List (List ℕ))
+    → (next false known).1 ≢ nothing
+    → next last (known ++ more) ≡ next false known
+next-grows last [] more found = absurd (found refl)
+next-grows last ([] ∷ known) more found = ap (skipped 1) (next-grows last known more found)
+next-grows last ((c ∷ head) ∷ known) more found = test (eqb c 64) known found
+  where
+    third : (plus : Bool) (seq mid : List ℕ) (rest : List (List ℕ))
+        → (cond plus (fourth false (c ∷ head) seq rest) (0, bad-mid mid)).1 ≢ nothing
+        → cond plus (fourth last (c ∷ head) seq (rest ++ more)) (0, bad-mid mid)
+          ≡ cond plus (fourth false (c ∷ head) seq rest) (0, bad-mid mid)
+    third false seq mid rest found = refl
+    third true seq mid [] found = absurd (found refl)
+    third true seq mid (qual ∷ rest) found = refl
+
+    test : (id : Bool) (known : List (List ℕ))
+        → (cond id (after-head false (c ∷ head) known) (0, bad-id)).1 ≢ nothing
+        → cond id (after-head last (c ∷ head) (known ++ more)) (0, bad-id)
+          ≡ cond id (after-head false (c ∷ head) known) (0, bad-id)
+    test false known found = refl
+    test true [] found = absurd (found refl)
+    test true (seq ∷ []) found = absurd (found refl)
+    test true (seq ∷ mid ∷ rest) found = third (starts-with 43 mid) seq mid rest found
+
+pub cut-anywhere : (last : Bool) (front back : List ℕ)
+    → (next false (lines false front)).1 ≢ nothing
+    → next last (lines last (front ++ back)) ≡ next false (lines false front)
+cut-anywhere last front back found =
+    let (more, same) = raw-lines-grow last front back in
+    ap (λ l. next last (map strip l)) same
+    ∙ ap (next last) (map-append strip (raw-lines false front) more)
+    ∙ next-grows last (lines false front) (map strip more) found

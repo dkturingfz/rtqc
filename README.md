@@ -3,7 +3,7 @@
 **FastQC-compatible sequencing quality-control tool written in [Rattle](https://github.com/anthropics/rattle) — with formally verified core statistics functions.**
 
 用 Rattle 重写的 FASTQ 测序质控工具：完整复刻原版 FastQC v0.13.0 的 12 个标准模块，
-输出与 MultiQC 兼容的 `fastqc_data.txt` / `summary.txt`；核心统计函数带 AnTT 形式化规约与证明。
+输出与 MultiQC 兼容的 `fastqc_data.txt` / `summary.txt`；核心统计函数和 FASTQ 切分规则带 AnTT 形式化规约与证明。
 
 > rtqc = **R**attle + Quali**t**y **C**ontrol（也读作 “right QC”）
 > 权威基准：FastQC v0.13.0（Java 原版）—— 黄金测试要求输出逐字节一致。
@@ -32,14 +32,14 @@
 bazel build //:rtqc                     # 编译 + 证明检查
 ./bazel-bin/rtqc tests/fastq/smoke.fastq  # 输出到 tests/fastq/ 下的 smoke_fastqc/ 与 smoke_fastqc.zip
 python3 tests/compare_golden.py         # 与 FastQC v0.13.0 黄金输出逐字节比对
-python3 tests/test_correctness.py       # 边界/错误路径回归（CRC、死锁、limits、casava、zip 等）
+python3 tests/test_correctness.py       # 边界/错误路径回归（CRC、.gz 切块、死锁、limits、casava、zip 等）
 python3 tests/fuzz_diff.py --cases 30   # 随机差分：-t1/2/3/4、stdin、.gz、双文件结果必须一致
 ```
 
 输出：默认同时写 `<name>_fastqc/` 目录和 `<name>_fastqc.zip`（内容相同）；`--noextract` 只写 zip，
 `--delete` 只写目录。不生成 HTML。
 
-`-t N` / `--threads N`（默认 1）是并行计算线程预算：单文件时对大文件做分块并行统计，并按预算并发
+`-t N` / `--threads N`（默认 1）是并行计算线程预算：单文件时对大文件（含 `.gz`）做分块并行统计，并按预算并发
 渲染报告模块；多个文件一起处理时，`N` 平均分给同一批同时处理的文件（如两文件 `-t 4` 各 2 线程，
 每个文件至少分到 1 线程），报告渲染并发数也不超过所分预算；`-t 1` 下逐文件串行。该计数不含读取
 线程，也不含每个 `.gz` 文件另有的一个解码线程（它占用 CPU，在集群上申请核数时请预留）。
@@ -69,7 +69,7 @@ python3 tests/fuzz_diff.py --cases 30   # 随机差分：-t1/2/3/4、stdin、.gz
 ```
 src/         Rattle 代码 + 契约（.rt）
 specs/       AnTT 数学定义
-proofs/      AnTT 证明（default_tactic / Invariants）
+proofs/      AnTT 证明（default_tactic / Invariants / Fastq：`src/fastq.rt` 的规则）
 tests/       黄金数据 + 与原版 diff 脚本
 docs/        设计文档与模块规约
 ```

@@ -1,0 +1,168 @@
+// The FASTQ rule. Every way of reading a file goes through `next_record`, which is proved to follow
+// `specs.next`: blank lines, then exactly four lines, as in FastQC's FastQFile.
+
+#![dialect(Rattle)]
+
+use core::simd::prelude::{SimdPartialEq, u8x32};
+
+/// Where a line's text starts and ends, without "\n" or "\r\n".
+pub type Place = (usize, usize);
+
+#[derive(Drop)]
+pub enum Outcome {
+    /// The first, second and fourth line.
+    Read(Place, Place, Place),
+    /// No whole record is left: the end if this is the last text, and else more text may complete it.
+    Nothing,
+    /// The first line doesn't start with '@'.
+    BadId,
+    /// The third line, which doesn't start with '+'.
+    BadMid(Place),
+    /// The file ends within a record.
+    Cut,
+}
+
+/// What stands at a position, and where the text after it starts.
+#[derive(Drop)]
+pub struct Step {
+    pub outcome: Outcome,
+    /// Lines passed: the blank ones, and the four of a record that was read.
+    pub lines: usize,
+    pub next: usize,
+}
+
+#[derive(Drop)]
+struct Line {
+    end: usize,
+    next: usize,
+}
+
+/// `last` says that no text follows this.
+#[inline(always)]
+#[total]
+pub fn next_record(text: &[u8], pos: usize, last: bool) -> Step
+    ensures follows {
+        specs.next last (specs.lines last (drop pos text.now))
+          ≡ (result.lines, specs.seen text.now result.outcome)
+    }
+    ensures moves { drop result.next text.now ≡ specs.after result.lines (drop pos text.now) }
+    ensures within { pos + result.lines ≤ result.next × result.next ≤ max pos (length text.now) }
+    ensures places { specs.Places (length text.now) result.outcome }
+{
+    let mut at = pos;
+    let mut lines = 0;
+    'blank: loop {
+        match line_at(text, at, last) {
+            None => return Step { outcome: Outcome::Nothing, lines, next: at },
+            Some(head) => {
+                if head.end > at {
+                    let step = four_lines(text, at, head, last);
+                    return Step { outcome: step.outcome, lines: lines + step.lines, next: step.next };
+                }
+                at = head.next;
+                lines += 1;
+            }
+        }
+    }
+}
+
+/// `head` is the line at `at`, and isn't blank.
+#[inline(always)]
+#[total]
+fn four_lines(text: &[u8], at: usize, head: Line, last: bool) -> Step
+    requires line { specs.IsLine last text.now at head.end head.next }
+    requires text { at < head.end }
+    ensures follows {
+        specs.next last (specs.lines last (drop at text.now))
+          ≡ (result.lines, specs.seen text.now result.outcome)
+    }
+    ensures moves { drop result.next text.now ≡ specs.after result.lines (drop at text.now) }
+    ensures within { at + result.lines ≤ result.next × result.next ≤ length text.now }
+    ensures places { specs.Places (length text.now) result.outcome }
+{
+    if text[at] != b'@' {
+        return Step { outcome: Outcome::BadId, lines: 0, next: at };
+    }
+    let Some(seq) = line_at(text, head.next, last) else {
+        return Step { outcome: cut(last), lines: 0, next: at };
+    };
+    let Some(mid) = line_at(text, seq.next, last) else {
+        return Step { outcome: cut(last), lines: 0, next: at };
+    };
+    if mid.end == seq.next || text[seq.next] != b'+' {
+        return Step { outcome: Outcome::BadMid((seq.next, mid.end)), lines: 0, next: at };
+    }
+    let Some(qual) = line_at(text, mid.next, last) else {
+        return Step { outcome: cut(last), lines: 0, next: at };
+    };
+    Step {
+        outcome: Outcome::Read((at, head.end), (head.next, seq.end), (mid.next, qual.end)),
+        lines: 4,
+        next: qual.next,
+    }
+}
+
+#[inline(always)]
+#[total]
+fn cut(last: bool) -> Outcome
+    ensures { result ≡ cond last types.fastq-Outcome.Cut types.fastq-Outcome.Nothing }
+{
+    if last { Outcome::Cut } else { Outcome::Nothing }
+}
+
+/// None at the end of the text, or if the line may go on in text still to come.
+#[inline(always)]
+#[total]
+fn line_at(text: &[u8], start: usize, last: bool) -> Option<Line>
+    ensures none { result ≡ None → specs.lines last (drop start text.now) ≡ [] }
+    ensures some {
+        (line : types.fastq-Line) → result ≡ Some line → specs.IsLine last text.now start line.end line.next
+    }
+{
+    if start >= text.len() {
+        return None;
+    }
+    let newline = find_newline(text, start);
+    if newline >= text.len() {
+        if !last {
+            return None;
+        }
+        return Some(Line { end: without_cr(text, start, newline), next: newline });
+    }
+    Some(Line { end: without_cr(text, start, newline), next: newline + 1 })
+}
+
+/// Drops a '\r' at the end of a line.
+#[inline(always)]
+#[total]
+fn without_cr(text: &[u8], start: usize, end: usize) -> usize
+    requires { start ≤ end × end ≤ length text.now }
+    ensures within { start ≤ result × result ≤ end }
+    ensures text {
+        specs.slice text.now (start, result) ≡ specs.strip (specs.slice text.now (start, end))
+    }
+{
+    if end > start && text[end - 1] == b'\r' { end - 1 } else { end }
+}
+
+/// The first '\n' from `start` on, or else the text's end.
+#[inline(always)]
+#[total]
+fn find_newline(text: &[u8], start: usize) -> usize
+    requires { start ≤ length text.now }
+    ensures { result ≡ start + specs.line-length (drop start text.now) }
+{
+    let len = text.len();
+    let mut i = start;
+    'vectors: while len - i >= 32 {
+        let bits = u8x32::from_slice(text.split_at(i).1).simd_eq(u8x32::splat(b'\n')).to_bitmask();
+        if bits != 0 {
+            return i + bits.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    'tail: while i < len && text[i] != b'\n' {
+        i += 1;
+    }
+    i
+}

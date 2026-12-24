@@ -14,8 +14,8 @@ from std.Path use ap, subst, sym, ◌∙◌
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given, core-pos_percentile-given, core-linear_interval-given, core-singles_vec-given, core-exp_groups_vec-given, core-linear_groups_vec-given
-from Rattle.rtqc.specs use count, sum, scan-first, scan-threshold, p10, lin-go, singles-upto, exp-groups, exp-groups-go, linear-groups, linear-groups-go
+from Rattle.rtqc.crate.given use core-count-given, core-sum_u64-given, core-median_length-given, core-pos_percentile-given, core-linear_interval-given, core-singles_vec-given, core-exp_groups_vec-given, core-linear_groups_vec-given, fastq-find_newline-given, fastq-next_record-given
+from Rattle.rtqc.specs use after, line-length, lines, next, skipped, count, sum, scan-first, scan-threshold, p10, lin-go, singles-upto, exp-groups, exp-groups-go, linear-groups, linear-groups-go
 
 abbrev pub core-count {𝓁} : core-count-given {𝓁, _}
 core-count = record {
@@ -86,4 +86,28 @@ core-linear_groups_vec = record {
     × (now.start + now.fuel > now.args.max_len)
     × (now.groups ++ linear-groups-go now.args.max_len now.interval now.start now.fuel
         ≡ linear-groups now.args.max_len);
+}
+
+-- The first "\n" from `start` on is also the first from `i` on.
+abbrev pub fastq-find_newline {𝓁} : fastq-find_newline-given {𝓁, _}
+fastq-find_newline = record {
+  vectors = λ now.
+    (now.i ≤ length now.text.now)
+    × (now.args.start + line-length (drop now.args.start now.text.now) ≡ now.i + line-length (drop now.i now.text.now));
+  vectors-measure = λ now. length now.text - now.i;
+  tail = λ now.
+    (now.i ≤ length now.text.now)
+    × (now.args.start + line-length (drop now.args.start now.text.now) ≡ now.i + line-length (drop now.i now.text.now));
+  tail-measure = λ now. length now.text - now.i;
+}
+
+abbrev pub fastq-next_record {𝓁} : fastq-next_record-given {𝓁, _}
+fastq-next_record = record {
+  blank = λ now.
+    (now.args.pos + now.lines ≤ now.at)
+    × (now.at ≤ max now.args.pos (length now.text.now))
+    × (drop now.at now.text.now ≡ after now.lines (drop now.args.pos now.text.now))
+    × (next now.last (lines now.last (drop now.args.pos now.text.now))
+        ≡ skipped now.lines (next now.last (lines now.last (drop now.at now.text.now))));
+  blank-measure = λ now. length now.text - now.at;
 }

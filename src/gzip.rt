@@ -3,77 +3,80 @@
 #![dialect(Rust)]
 
 use gunzip::{Gunzip, Status};
-use std::fs;
 use std::io::Read;
 
-const CHUNK: usize = 1024 * 1024;
+/// Reads what a gzip file decodes to.
+pub struct Reader<R: Read> {
+    source: R,
+    decoder: Gunzip,
+    input: Vec<u8>,
+    at: usize,
+    len: usize,
+    failure: Option<String>,
+}
 
-/// Decodes a gzip file, of which `input` was read before, and sends the output in chunks.
-pub fn decode_file_to_sender(
-    mut file: fs::File,
-    mut input: Vec<u8>,
-    tx: std::sync::mpsc::SyncSender<(Vec<u8>, usize)>,
-) -> Result<(), String> {
-    let mut decoder = Gunzip::new();
-    let mut out: Vec<u8> = vec![0u8; CHUNK];
-    let mut filled = 0usize;
-    let mut len = input.len();
-    input.resize(if len > 65536 { len } else { 65536 }, 0);
-    loop {
-        let mut at = 0usize;
-        loop {
-            let part = decoder.feed(&input[at..len], &mut out[filled..]);
-            at += part.read;
-            filled += part.wrote;
+impl<R: Read> Reader<R> {
+    /// `start` was read from the source before.
+    pub fn new(source: R, start: Vec<u8>) -> Reader<R> {
+        let len = start.len();
+        let mut input = start;
+        input.resize(if len > 65536 { len } else { 65536 }, 0);
+        Reader { source: source, decoder: Gunzip::new(), input: input, at: 0, len: len, failure: None }
+    }
+
+    /// Fills `out`, unless the file ends first, and gives how much it wrote. 0 is the end of a valid file.
+    /// All that comes before an error is given out before it, so where the caller cuts the output doesn't matter.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, String> {
+        if let Some(e) = self.failure.take() {
+            return Err(e);
+        }
+        let mut wrote = 0usize;
+        let failure = loop {
+            let part = self.decoder.feed(&self.input[self.at..self.len], &mut out[wrote..]);
+            self.at += part.read;
+            wrote += part.wrote;
             match part.status {
-                Status::NeedInput => break,
-                Status::NeedOutput => {
-                    let chunk = std::mem::replace(&mut out, vec![0u8; CHUNK]);
-                    if tx.send((chunk, filled)).is_err() {
-                        return Err(String::from("gzip output consumer closed"));
-                    }
-                    filled = 0;
-                }
-                Status::Invalid => return Err(String::from("invalid gzip data")),
+                Status::NeedOutput => return Ok(wrote),
+                Status::Invalid => break "invalid gzip data",
+                Status::NeedInput => {}
             }
-        }
-        len = match file.read(input.as_mut_slice()) {
-            Ok(n) => n,
-            Err(_) => return Err(String::from("I/O error reading gzip input")),
+            self.at = 0;
+            self.len = match self.source.read(self.input.as_mut_slice()) {
+                Ok(n) => n,
+                Err(_) => {
+                    self.len = 0;
+                    break "I/O error reading gzip input";
+                }
+            };
+            if self.len == 0 {
+                if self.decoder.is_complete() {
+                    return Ok(wrote);
+                }
+                break "truncated gzip data";
+            }
         };
-        if len == 0 {
-            break;
+        if wrote == 0 {
+            return Err(String::from(failure));
         }
+        self.failure = Some(String::from(failure));
+        Ok(wrote)
     }
-    if !decoder.is_complete() {
-        return Err(String::from("truncated gzip data"));
-    }
-    if filled > 0 && tx.send((out, filled)).is_err() {
-        return Err(String::from("gzip output consumer closed"));
-    }
-    Ok(())
 }
 
 /// The whole of a gzip file in memory, or None if it is invalid.
 pub fn decode_all(data: &[u8]) -> Option<Vec<u8>> {
-    let mut decoder = Gunzip::new();
+    let mut reader = Reader::new(data, Vec::new());
     let mut out: Vec<u8> = Vec::new();
     let mut filled = 0usize;
-    let mut at = 0usize;
     loop {
-        if out.len() - filled < CHUNK {
-            let more = if out.len() > CHUNK { out.len() } else { CHUNK };
-            out.resize(out.len() + more, 0);
-        }
-        let part = decoder.feed(&data[at..], &mut out[filled..]);
-        at += part.read;
-        filled += part.wrote;
-        match part.status {
-            Status::NeedInput => break,
-            Status::NeedOutput => {}
-            Status::Invalid => return None,
+        // Twice as much each time, from 1 MiB.
+        out.resize(if filled == 0 { 1 << 20 } else { 2 * filled }, 0);
+        match reader.read(&mut out[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
         }
     }
     out.truncate(filled);
-    if decoder.is_complete() { Some(out) } else { None }
+    Some(out)
 }
