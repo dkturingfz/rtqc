@@ -5251,7 +5251,7 @@ fn run() -> u8 {
             println!("         -t/--threads N  --noextract (zip only)  --delete (directory only)");
             return 0;
         } else if a == "--version" || a == "-v" {
-            println!("rtqc 0.1.6 (FastQC v0.13.0 compatible)");
+            println!("rtqc 0.1.7 (FastQC v0.13.0 compatible)");
             return 0;
         } else if a == "--nogroup" {
             opts.group_mode = 1;

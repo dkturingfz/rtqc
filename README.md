@@ -37,7 +37,12 @@ python3 tests/fuzz_diff.py --cases 30   # 随机差分：-t1/2/3/4、stdin、.gz
 ```
 
 输出：默认同时写 `<name>_fastqc/` 目录和 `<name>_fastqc.zip`（内容相同）；`--noextract` 只写 zip，
-`--delete` 只写目录。不生成 HTML。多个文件一起处理时，`-t N` 的线程平均分给同时处理的文件。
+`--delete` 只写目录。不生成 HTML。
+
+`-t N` / `--threads N`（默认 1）是并行计算线程预算：单文件时对大文件做分块并行统计，并按预算并发
+渲染报告模块；多个文件一起处理时，`N` 平均分给同一批同时处理的文件（如两文件 `-t 4` 各 2 线程，
+每个文件至少分到 1 线程），报告渲染并发数也不超过所分预算；`-t 1` 下逐文件串行。该计数不含流式读取 /
+gzip 解码等 I/O helper 线程。
 
 `fuzz_diff.py --java /path/to/fastqc` 会同时与 FastQC v0.13.0 原版对比；失败用例会打印 seed，用
 `--seed N --cases 1` 复现。发布 Release 后，GitHub Actions 会自动对发布的二进制跑以上三个脚本。

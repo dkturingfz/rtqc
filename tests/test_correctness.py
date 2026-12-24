@@ -52,8 +52,8 @@ def main():
 
         # 2b. --version reports current release version
         rv = run(["--version"])
-        ok &= check("--version reports 0.1.6",
-                    rv.returncode == 0 and rv.stdout.decode().strip() == "rtqc 0.1.6 (FastQC v0.13.0 compatible)",
+        ok &= check("--version reports 0.1.7",
+                    rv.returncode == 0 and rv.stdout.decode().strip() == "rtqc 0.1.7 (FastQC v0.13.0 compatible)",
                     rv.stdout.decode().strip())
 
         # 3. unknown option / missing values / missing limits file are errors
