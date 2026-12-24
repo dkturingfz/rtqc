@@ -79,11 +79,24 @@ def make_case(r):
             # Quality lines may start with '@' too, so look for a whole header.
             mark = nl + (b"@SIM:" if kind["tiles"] else b"@read")
             at = data.find(mark, r.randrange(len(data) * 3 // 4))
-            data = data[:at + len(nl)] + b"X" + data[at + len(nl) + 1:]
+            if at < 0:
+                at = data.find(mark)
+            if at < 0:
+                data = b"X" + data[1:]
+            else:
+                pos = at + len(nl)
+                data = data[:pos] + b"X" + data[pos + 1:]
         else:
             for _ in range(2 if damage == "two midlines" else 1):
-                at = data.find(nl + b"+" + nl, r.randrange(len(data) * 3 // 4))
-                data = data[:at + len(nl)] + b"X" + data[at + len(nl) + 1:]
+                mark = nl + b"+" + nl
+                at = data.find(mark, r.randrange(len(data) * 3 // 4))
+                if at < 0:
+                    at = data.find(mark)
+                if at < 0:
+                    data = b"X" + data[1:]
+                else:
+                    pos = at + len(nl)
+                    data = data[:pos] + b"X" + data[pos + 1:]
     elif r.random() < 0.2:
         data = data.rstrip(b"\r\n")
     opts = []
