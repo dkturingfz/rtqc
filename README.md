@@ -8,23 +8,49 @@
 > rtqc = **R**attle + Quali**t**y **C**ontrol（也读作 “right QC”）
 > 权威基准：FastQC v0.13.0（Java 原版）—— 黄金测试要求输出逐字节一致。
 
-## 状态
+## 功能
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| **M1** | **算法规约：12 模块算法、阈值、输出格式、边界语义的源码级核对** | ✅ 完成 |
-| M2 | 一期：单文件 + 模块 1/2/4/5/7/8 + 黄金 diff 为零 + 规约 | ✅ 功能完成：黄金 7/7 逐字节一致（**Java FastQC v0.13.0 基线**）；stdin(`stdin:NAME`)、`--nogroup`/`--outdir`/`--phred64`、错误路径对齐 ✓；已验证并接入 19 个纯函数（`core.rt`：count、upper_byte、gc_percent、count_a/c/g/t/n、seq_len、gc_count、sum_u64、median_length、pos_percentile、pos_mean_parts、percentile_of、group_percentile_parts、group_mean_value、linear_interval、make_groups）；全部统计/分组纯函数已迁入 plain Rattle 并带 AnTT 规约与证明 |
-| M3 | 二期：Per tile、Per sequence GC content（理论分布）、Adapter Content、Kmer Content（`--kmers` 开启，默认禁用）+ Casava tile 头解析 | ✅ 完成：模块 3/6/11 纳入黄金逐字节对比 7/7 全过；Kmer 启用路径与启用 kmer 的 FastQC v0.13.0 对比一致；`--nogroup`/`--phred64` 回归通过 |
-| M4 | 二期：Sequence Duplication Levels、Overrepresented sequences（151 条内置 contaminant、自定义 `-a/-c` 库、`--dup_length`、10 万唯一序列冻结与迭代外推、`fastqc.fo`） | ✅ 完成：全部 12 模块中的 11 个默认模块纳入黄金比对比，7/7 逐字节一致（含并列排序、空文件 NaN、外推边界） |
-| M5 | 三期：gzip 输入（流式 inflate、独立解码线程+解析流水线、CRC/ISIZE 校验、多成员 gzip） | ✅ 完成：单成员/多成员 `.gz` 全模块逐字节一致；解码用带证明的 [zstream-rt](https://github.com/dkturingfz/zstream-rt)，内存不随文件增长 |
-| M6 | 三期：多文件、目录输入、`--casava`/`--nofilter`、`--dup_length`、`fastqc.fo`、SIMD 热路径、单遍读取记录切块数据并行 + 文件级线程并行、性能达标 | ✅ 完成；98.25GB 十文件套件（含长读，冷盘）rtqc 单线程 **422.3 MB/s** / 4 线程 **447.6 MB/s**（每核 111.9），超过 FastQC-Rust v1.1.1（364.4 / 438.8，每核 109.7）与 Sequali 1.0.2（280.9 / 402.0，每核 40.2）；1GB 单文件单线程短读 **615.2 MB/s**、长读 **950.4 MB/s**，`-t4` 短读 **1617.3 MB/s**、长读 **2274.9 MB/s**；Rattle zlib 569.6 MB/s > zlib-rs 493.5 MB/s |
+- FastQC v0.13.0 的全部 12 个模块；Kmer Content 与原版一样默认关闭，用 `--kmers` 开启。
+- 输入：FASTQ、`.gz`（含多成员）、stdin、多文件、目录、`--casava`。
+- 输出：`fastqc_data.txt`、`summary.txt` 和 zip，可直接交给 MultiQC；不生成 HTML 报告。
+- 单文件也能多线程（`-t N`），任意线程数结果相同；内存不随文件大小增长。
+
+## 速度对比
+
+同一台机器、同一份文件，rtqc v0.1.9 用时及相对各工具**快多少倍**（其他工具用时 ÷ rtqc 用时）：
+
+**单线程（`-t 1`）**
+
+| 输入 | rtqc | 比 FastQC v0.13.0（Java） | 比 falco 2.0.4 | 比 FastQC-Rust 1.1.1 | 比 Sequali 1.0.2 |
+|---|---:|---:|---:|---:|---:|
+| 短读 FASTQ，319 MB | 1.02s | **11×** | 1.0× | 1.4× | 2.1× |
+| 短读 `.gz`，170 MB | 1.08s | **12×** | 1.8× | 2.3× | 3.0× |
+| 长读 FASTQ，100 MB | 0.37s | **11×** | 1.7× | 2.2× | 15× |
+| 长读 `.gz`，53 MB | 0.46s | **13×** | 1.8× | 2.4× | 14× |
+
+**4 线程（`-t 4`）**
+
+| 输入 | rtqc | 比 FastQC v0.13.0（Java） | 比 falco 2.0.4 | 比 FastQC-Rust 1.1.1 | 比 Sequali 1.0.2 |
+|---|---:|---:|---:|---:|---:|
+| 短读 FASTQ，319 MB | 0.44s | **12×** | 1.1× | 2.5× | 4.9× |
+| 短读 `.gz`，170 MB | 0.67s | **7.7×** | 1.7× | 1.7× | 3.7× |
+| 长读 FASTQ，100 MB | 0.25s | **13×** | 1.3× | 2.3× | 22× |
+| 长读 `.gz`，53 MB | 0.31s | **13×** | 2.0× | 2.1× | 20× |
+
+- 环境：4 vCPU 云主机（Xeon 2.60GHz），热缓存，交错运行取中位数；该机器波动约 20%，1.1× 应视为持平。
+- 数据是合成的，短读 100bp、长读 25kb。文件较小，FastQC 的启动和轮询等待（约 1 秒）占一部分，文件越大倍数会有变化。
+- 各工具都用默认设置，工作量不完全相同：其他工具还会生成 HTML 报告，Sequali 的统计模块也不同；
+  `.gz` 时 rtqc 的解码线程不计入 `-t`。
+- 用时、CPU、内存和 98 GB 套件的结果见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
+
+## 使用
 
 ### 预编译 Release 运行要求
 
-- 平台：**x86_64 Linux**（静态链接，无动态库依赖；无需安装 Java / Rattle / Bazel）。
-- CPU：需要支持 **x86-64-v3**（AVX2 / FMA / BMI / LZCNT / POPCNT 等；约 Intel Haswell 2013+ / AMD Zen+）。
+- 平台：**仅支持 x86_64 Linux**（静态链接，无动态库依赖；无需安装 Java / Rattle / Bazel）。
+- CPU：需要支持 **x86-64-v3**（AVX2 / FMA / BMI / LZCNT / POPCNT 等；约 Intel Haswell 2013 起 / AMD Zen 2017 起）。
   更老的 x86_64 CPU 可能无法运行（非法指令 `SIGILL`）。
-- ARM64 Linux / macOS / Windows 需要从源码重新构建。
+- 不支持 ARM64、macOS 和原生 Windows，从源码构建也不行：Rattle 编译器目前只能生成 x86-64 Linux 程序。
 
 ### 本地运行 / 测试
 
@@ -64,7 +90,7 @@ python3 tests/fuzz_diff.py --cases 30   # 随机差分：-t1/2/3/4、stdin、.gz
 - [docs/modules/README.md](docs/modules/README.md) — 模块规约索引（12 模块 + 解析器 + 全局规则）
 - [docs/modules/14-format-rules.md](docs/modules/14-format-rules.md) — 全局规则：阈值表、分组函数、数值格式化、边界行为（已源码级确认）
 
-## 项目结构（规划）
+## 项目结构
 
 ```
 src/         Rattle 代码 + 契约（.rt）
