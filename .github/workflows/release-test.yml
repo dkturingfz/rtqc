@@ -1,4 +1,4 @@
-# Tests the published binary. Building Rattle itself takes hours, so CI does not build.
+# Tests the binary that a published release offers for download. build.yml makes it.
 name: release-test
 
 on:
@@ -34,4 +34,4 @@ jobs:
           chmod +x rtqc
       - run: python3 tests/compare_golden.py
       - run: python3 tests/test_correctness.py
-      - run: python3 tests/fuzz_diff.py --seed "$GITHUB_RUN_NUMBER" --cases 40
+      - run: python3 tests/fuzz_diff.py --seed "$((GITHUB_RUN_NUMBER * 1000))" --cases 40

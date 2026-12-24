@@ -1,0 +1,90 @@
+# Checks the proofs, builds the program and tests it. For a tag, also drafts a release with that very binary.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The commit that zstream-rt's proofs need too.
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  # Its compiler, which takes hours to build. The verdict relies on this file.
+  COMPILER: https://github.com/dkturingfz/zstream-rt/releases/download/rattle-3237c149/rattle.gz
+  COMPILER_SHA256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: anthropics/rattle
+          ref: ${{ env.RATTLE_COMMIT }}
+          path: third_party/rattle
+          persist-credentials: false
+
+      - name: Get the compiler
+        run: |
+          mkdir -p third_party/rattle/rattle/build
+          cd third_party/rattle/rattle/build
+          curl -fsSL --retry 3 "$COMPILER" | gunzip > rattle
+          echo "$COMPILER_SHA256  rattle" | sha256sum --check
+          chmod +x rattle
+
+      # The empty file is for .bazel-downloader, whose mirror is near the author and not near GitHub.
+      - name: Check the proofs, and build the program
+        run: |
+          touch "$RUNNER_TEMP/no-mirror"
+          bazelisk build //:rtqc \
+            --override_module=rattle="$PWD/third_party/rattle/rattle" \
+            --downloader_config="$RUNNER_TEMP/no-mirror"
+
+      - run: python3 tests/compare_golden.py
+      - run: python3 tests/test_correctness.py
+      - run: python3 tests/fuzz_diff.py --seed "$((GITHUB_RUN_NUMBER * 1000))" --cases 40
+
+      - name: Name the files as a release has them
+        run: |
+          mkdir release
+          cp bazel-bin/rtqc release/rtqc-x86_64-linux
+          cd release
+          sha256sum rtqc-x86_64-linux | tee rtqc-x86_64-linux.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtqc-x86_64-linux
+          path: release/
+          if-no-files-found: error
+
+  # Only a draft: a person publishes it, and then release-test.yml tests what can be downloaded.
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtqc-x86_64-linux
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x rtqc-x86_64-linux
+          ./rtqc-x86_64-linux --version | grep -F "rtqc ${GITHUB_REF_NAME#v} "
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            --title "rtqc $GITHUB_REF_NAME" rtqc-x86_64-linux rtqc-x86_64-linux.sha256
