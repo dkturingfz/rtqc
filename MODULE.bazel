@@ -11,6 +11,14 @@ local_path_override(
     path = "../rattle-main/rattle",  # ~/rattle/rattle-main/rattle
 )
 
+# The proved gzip decoder. Pinned by commit; it needs Rattle at 3237c149, which its proofs were checked with.
+bazel_dep(name = "zstream")
+git_override(
+    module_name = "zstream",
+    commit = "1d3773059f4afa37d49c76720a735bd0c859faf1",
+    remote = "https://github.com/dkturingfz/zstream-rt.git",
+)
+
 # rules_rust reads only the root module's settings, and rattle registers its Rust toolchain as
 # a dev dependency, so as the root module we register the same toolchain that Rattle's build
 # uses for `@antt_src//:antt` (see rattle/MODULE.bazel).

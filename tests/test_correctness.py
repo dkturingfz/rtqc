@@ -14,8 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.abspath(os.path.join(HERE, "..", "bazel-bin", "rtqc"))
 
 
-def run(args, cwd=None, timeout=20):
-    return subprocess.run([BIN] + args, cwd=cwd, capture_output=True, timeout=timeout)
+def run(args, cwd=None, timeout=20, input=None):
+    return subprocess.run([BIN] + args, cwd=cwd, capture_output=True, timeout=timeout, input=input)
 
 
 def check(name, cond, detail=""):
@@ -40,6 +40,27 @@ def main():
             open(p, "wb").write(bad)
             r = run([p], cwd=root)
             ok &= check("gzip corrupt " + name + " rejected", r.returncode != 0, "rc=%d" % r.returncode)
+
+        # 1b. the gzip data is blamed, not the text that it cuts off, and stdin rejects the same files
+        long_text = raw * (3_000_000 // len(raw) + 1)
+        long_gz = gzip.compress(long_text, 1)
+        half = len(long_gz) // 2
+        for name, bad, message in [
+            ("cut", long_gz[:half], b"truncated gzip data"),
+            ("cut in the trailer", long_gz[:-3], b"truncated gzip data"),
+            ("wrong crc", long_gz[:-8] + bytes([long_gz[-8] ^ 1]) + long_gz[-7:], b"invalid gzip data"),
+            ("junk after it", long_gz + b"junk", b"invalid gzip data"),
+        ]:
+            p = os.path.join(root, "bad.fastq.gz")
+            open(p, "wb").write(bad)
+            r = run([p], cwd=root)
+            piped = run(["--outdir", root, "stdin:bad.fastq.gz"], input=bad)
+            ok &= check("gzip " + name + ": says so", r.returncode != 0 and message in r.stderr, repr(r.stderr[-200:]))
+            ok &= check("gzip " + name + ": rejected on stdin", piped.returncode != 0, "rc=%d" % piped.returncode)
+        p = os.path.join(root, "badtext.fastq.gz")
+        open(p, "wb").write(gzip.compress(raw + b"no header\n" + long_text))
+        r = run([p], cwd=root)
+        ok &= check("gzip with bad text: the text is blamed", b"ID line didn't start" in r.stderr, repr(r.stderr[-200:]))
 
         # 2. large malformed file must not deadlock the streaming reader
         bigbad = os.path.join(root, "bigbad.fastq")

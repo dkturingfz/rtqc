@@ -10,6 +10,6 @@ rattle_binary(
     o3 = True,
     deps = [
         "@rattle//library/std",
-        "@rattle//examples/zlib/variants/faster:codec",
+        "@zstream//gunzip",
     ],
 )

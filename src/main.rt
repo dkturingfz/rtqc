@@ -174,125 +174,6 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-fn decompress_gzip(data: &[u8]) -> Option<Vec<u8>> {
-    let mut result: Vec<u8> = Vec::new();
-    let mut pos: usize = 0;
-    let n = data.len();
-    let mut members = 0usize;
-    while pos < n {
-        if pos + 10 > n {
-            return None;
-        }
-        if data[pos] != 0x1f || data[pos + 1] != 0x8b || data[pos + 2] != 8 {
-            return None;
-        }
-        let flg = data[pos + 3];
-        let mut hp = pos + 10;
-        if flg & 4 != 0 {
-            if hp + 2 > n {
-                return None;
-            }
-            let xlen = (data[hp] as usize) | ((data[hp + 1] as usize) << 8);
-            hp += 2 + xlen;
-            if hp > n {
-                return None;
-            }
-        }
-        if flg & 8 != 0 {
-            while hp < n && data[hp] != 0 {
-                hp += 1;
-            }
-            if hp >= n {
-                return None;
-            }
-            hp += 1;
-        }
-        if flg & 16 != 0 {
-            while hp < n && data[hp] != 0 {
-                hp += 1;
-            }
-            if hp >= n {
-                return None;
-            }
-            hp += 1;
-        }
-        if flg & 2 != 0 {
-            hp += 2;
-            if hp > n {
-                return None;
-            }
-        }
-        if hp >= n {
-            return None;
-        }
-        let raw = &data[hp..];
-        let most = raw.len().saturating_mul(1032).saturating_add(1048576);
-        let mut cap = raw.len().saturating_mul(4).saturating_add(1024);
-        if cap > most {
-            cap = most;
-        }
-        let mut used_in: usize = 0;
-        let mut member: Vec<u8> = Vec::new();
-        let mut done = false;
-        while !done {
-            let mut buf: Vec<u8> = vec![0u8; cap];
-            match codec::inflate(raw, buf.as_mut_slice()) {
-                Ok(pair) => {
-                    let out_len = pair.0;
-                    used_in = pair.1;
-                    buf.truncate(out_len);
-                    member = buf;
-                    done = true;
-                }
-                Err(codec::Error::TooSmall) => {
-                    if cap >= most {
-                        return None;
-                    }
-                    cap = cap.saturating_mul(2);
-                    if cap > most {
-                        cap = most;
-                    }
-                }
-                Err(_) => {
-                    return None;
-                }
-            }
-        }
-        if hp + used_in + 8 > n {
-            return None;
-        }
-        let trailer = hp + used_in;
-        let expected_crc = (data[trailer] as u32)
-            | ((data[trailer + 1] as u32) << 8)
-            | ((data[trailer + 2] as u32) << 16)
-            | ((data[trailer + 3] as u32) << 24);
-        let expected_size = (data[trailer + 4] as u32)
-            | ((data[trailer + 5] as u32) << 8)
-            | ((data[trailer + 6] as u32) << 16)
-            | ((data[trailer + 7] as u32) << 24);
-        if crc32_ieee(member.as_slice()) != expected_crc {
-            return None;
-        }
-        if (member.len() as u32) != expected_size {
-            return None;
-        }
-        for i in 0..member.len() {
-            result.push(member[i]);
-        }
-        pos = hp + used_in + 8;
-        members += 1;
-        if pos < n {
-            if pos + 2 > n || data[pos] != 0x1f || data[pos + 1] != 0x8b {
-                return None;
-            }
-        }
-    }
-    if members == 0 {
-        None
-    } else {
-        Some(result)
-    }
-}
 
 // ───────────────────────── 位置分组（BaseGroup.makeLinearBaseGroups） ─────────────────────────
 
@@ -3327,9 +3208,10 @@ fn parse_stream_gzip_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, 
     let res = parse_stream_rx(st, rx, free_tx, Vec::new(), 0, kmers_on, dup_len, casava_filter);
     let joined = decoder.join();
     match res {
-        Err(e) => Err(e),
-        Ok(()) => match joined {
-            Ok(Ok(())) => Ok(()),
+        // Bad gzip data also cuts the text off, so it is the cause to name.
+        Err(e) if e != TRUNC_MSG => Err(e),
+        res => match joined {
+            Ok(Ok(())) => res,
             Ok(Err(msg)) => Err(msg),
             Err(_) => Err(String::from("gzip decoder thread panicked")),
         },
@@ -4583,7 +4465,7 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
             let magic_gz = data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b;
             let mut decoded: Vec<u8>;
             if ends_with_gz(path) || magic_gz {
-                let h = std::thread::spawn(move || decompress_gzip(data.as_slice()));
+                let h = std::thread::spawn(move || gzip::decode_all(data.as_slice()));
                 match h.join() {
                     Ok(Some(d)) => {
                         decoded = d;

@@ -77,6 +77,8 @@
 | FastQC-Rust v1.1.1 | 同上 | 1 | 0.161s | 177.1 MB/s |
 | Java FastQC v0.13.0 | 同上 | 1 | 3.104s | 9.2 MB/s |
 
+> 上表和下面的内存数据测自旧的手写解码器。现已换成 [zstream-rt](https://github.com/dkturingfz/zstream-rt)，待在同一机器上重测。
+
 流式 gzip 路径解码线程与解析线程通过有界通道重叠执行；212.6 MB 解压输出（113.6 MB `.gz`）实测峰值 RSS 62.5 MB，
 内存不随文件大小增长，并校验每个 member 的 CRC32 / ISIZE。
 
@@ -92,9 +94,8 @@ Rattle zlib 比 zlib-rs 0.6.6 快约 **15%**（569.6 vs 493.5 MB/s）。
 ## 6. 关键优化（本轮）
 
 - 单文件流式 FASTQ 解析：独立 reader 线程 + 有界缓冲池通道（IO 与解析重叠，消除大文件整读内存）
-- 流式 gzip 解码器（`src/gzip.rt`）：64 KiB 输入缓冲 + 32 KiB 滑窗，边解压边向解析线程发送 1 MiB 块，
-  支持多成员 gzip、stored/fixed/dynamic DEFLATE，slice-by-8 CRC32 与 ISIZE 校验；
-  Huffman 解码表改两级（10 位主表 + 按前缀二级表），输出缓冲预留 `CHUNK+258` 避免匹配触发扩容
+- 流式 gzip（`src/gzip.rt`）：由带证明的 zstream-rt 解码并校验 CRC32 / ISIZE，边解压边向解析线程发送 1 MiB 块；
+  文件与 stdin 用同一个解码器
 - 单文件 `-t2/-t4` 统计并行：≥1MB 纯文本文件由单个 reader 一次读入并按 4 行记录边界切 16MB 块，
   通过 `Arc<Vec<u8>>` 无拷贝共享给常驻 chunk workers（核心统计）与 dup/tile/kmer sidecar；worker 常驻并复用 Stats，
   结束只合并一次；各块 GC pair 带块号流式重放以保持 f64 顺序；只读解析在遇到小写序列时才复制记录前缀。
