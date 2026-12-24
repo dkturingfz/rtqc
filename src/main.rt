@@ -4888,6 +4888,32 @@ fn expand_directory(path: &str) -> Vec<String> {
     out
 }
 
+/// One of the four report module groups. Keeping the groups in one function lets
+/// the caller cap how many run concurrently to the thread budget it was given.
+fn render_module_group(g: usize, st: &Stats, filename: &str, encoding: &str, mode: u8, offset: usize, contams: &Vec<Contaminant>, do_kmers: bool) -> Parts {
+    let mut q = Parts::new();
+    if g == 0 {
+        module_basic_stats(st, filename, encoding, &mut q);
+        module_per_base_quality(st, filename, mode, offset, &mut q);
+        module_per_tile_quality(st, filename, mode, offset, &mut q);
+        module_per_sequence_quality(st, filename, offset, &mut q);
+    } else if g == 1 {
+        module_per_base_content(st, filename, mode, &mut q);
+        module_per_sequence_gc(st, filename, &mut q);
+        module_per_base_n(st, filename, mode, &mut q);
+        module_length_distribution(st, filename, mode, &mut q);
+    } else if g == 2 {
+        module_duplication_levels(st, filename, &mut q);
+        module_overrepresented(st, filename, contams, &mut q);
+    } else {
+        module_adapter_content(st, filename, mode, &mut q);
+        if do_kmers {
+            module_kmer_content(st, filename, mode, &mut q);
+        }
+    }
+    q
+}
+
 fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_path: &str, opts: &Opts) -> u8 {
     let adapter_defs = match &opts.adapter_file {
         Some(path) => load_adapters(path.as_str()),
@@ -5059,46 +5085,23 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
         Some(path) => build_contaminants_from_file(path.as_str()),
         None => build_contaminants(),
     };
-    if opts.threads > 1 {
-        // Module-level threading: contiguous module groups run concurrently, then
-        // their data/summary blocks are concatenated in canonical report order.
-        let st_r = &st;
-        let name_r = display_name;
-        let enc_r = encoding;
-        let off = offset;
-        let mode = opts.group_mode;
-        let cont_r = &contams;
+    // Module-level threading: contiguous module groups run concurrently, then
+    // their data/summary blocks are concatenated in canonical report order.
+    // Concurrency is capped by opts.threads, which is this file's share of the
+    // run's thread budget (1 -> serial, 2/3 -> two/three groups at a time, 4+ -> all four).
+    let st_r = &st;
+    let name_r = display_name;
+    let enc_r = encoding;
+    let off = offset;
+    let mode = opts.group_mode;
+    let cont_r = &contams;
+    let mut groups: Vec<Parts> = Vec::new();
+    if opts.threads >= 4 {
         let (p0, p1, p2, p3) = std::thread::scope(|scope| {
-            let h0 = scope.spawn(move || {
-                let mut q = Parts::new();
-                module_basic_stats(st_r, name_r, enc_r, &mut q);
-                module_per_base_quality(st_r, name_r, mode, off, &mut q);
-                module_per_tile_quality(st_r, name_r, mode, off, &mut q);
-                module_per_sequence_quality(st_r, name_r, off, &mut q);
-                q
-            });
-            let h1 = scope.spawn(move || {
-                let mut q = Parts::new();
-                module_per_base_content(st_r, name_r, mode, &mut q);
-                module_per_sequence_gc(st_r, name_r, &mut q);
-                module_per_base_n(st_r, name_r, mode, &mut q);
-                module_length_distribution(st_r, name_r, mode, &mut q);
-                q
-            });
-            let h2 = scope.spawn(move || {
-                let mut q = Parts::new();
-                module_duplication_levels(st_r, name_r, &mut q);
-                module_overrepresented(st_r, name_r, cont_r, &mut q);
-                q
-            });
-            let h3 = scope.spawn(move || {
-                let mut q = Parts::new();
-                module_adapter_content(st_r, name_r, mode, &mut q);
-                if do_kmers {
-                    module_kmer_content(st_r, name_r, mode, &mut q);
-                }
-                q
-            });
+            let h0 = scope.spawn(move || render_module_group(0, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h1 = scope.spawn(move || render_module_group(1, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h2 = scope.spawn(move || render_module_group(2, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h3 = scope.spawn(move || render_module_group(3, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
             (
                 match h0.join() { Ok(q) => q, Err(_) => Parts::new() },
                 match h1.join() { Ok(q) => q, Err(_) => Parts::new() },
@@ -5106,29 +5109,54 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
                 match h3.join() { Ok(q) => q, Err(_) => Parts::new() },
             )
         });
-        p.data.push_str(p0.data.as_str());
-        p.data.push_str(p1.data.as_str());
-        p.data.push_str(p2.data.as_str());
-        p.data.push_str(p3.data.as_str());
-        p.summary.push_str(p0.summary.as_str());
-        p.summary.push_str(p1.summary.as_str());
-        p.summary.push_str(p2.summary.as_str());
-        p.summary.push_str(p3.summary.as_str());
+        groups.push(p0);
+        groups.push(p1);
+        groups.push(p2);
+        groups.push(p3);
+    } else if opts.threads == 3 {
+        let (p0, p1, p2) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(move || render_module_group(0, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h1 = scope.spawn(move || render_module_group(1, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h2 = scope.spawn(move || render_module_group(2, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            (
+                match h0.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h1.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h2.join() { Ok(q) => q, Err(_) => Parts::new() },
+            )
+        });
+        groups.push(p0);
+        groups.push(p1);
+        groups.push(p2);
+        groups.push(render_module_group(3, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+    } else if opts.threads == 2 {
+        let (p0, p1) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(move || render_module_group(0, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h1 = scope.spawn(move || render_module_group(1, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            (
+                match h0.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h1.join() { Ok(q) => q, Err(_) => Parts::new() },
+            )
+        });
+        let (p2, p3) = std::thread::scope(|scope| {
+            let h2 = scope.spawn(move || render_module_group(2, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            let h3 = scope.spawn(move || render_module_group(3, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
+            (
+                match h2.join() { Ok(q) => q, Err(_) => Parts::new() },
+                match h3.join() { Ok(q) => q, Err(_) => Parts::new() },
+            )
+        });
+        groups.push(p0);
+        groups.push(p1);
+        groups.push(p2);
+        groups.push(p3);
     } else {
-        module_basic_stats(&st, display_name, encoding, &mut p);
-        module_per_base_quality(&st, display_name, opts.group_mode, offset, &mut p);
-        module_per_tile_quality(&st, display_name, opts.group_mode, offset, &mut p);
-        module_per_sequence_quality(&st, display_name, offset, &mut p);
-        module_per_base_content(&st, display_name, opts.group_mode, &mut p);
-        module_per_sequence_gc(&st, display_name, &mut p);
-        module_per_base_n(&st, display_name, opts.group_mode, &mut p);
-        module_length_distribution(&st, display_name, opts.group_mode, &mut p);
-        module_duplication_levels(&st, display_name, &mut p);
-        module_overrepresented(&st, display_name, &contams, &mut p);
-        module_adapter_content(&st, display_name, opts.group_mode, &mut p);
-        if do_kmers {
-            module_kmer_content(&st, display_name, opts.group_mode, &mut p);
+        for g in 0..4 {
+            groups.push(render_module_group(g, st_r, name_r, enc_r, mode, off, cont_r, do_kmers));
         }
+    }
+    for gi in 0..groups.len() {
+        p.data.push_str(groups[gi].data.as_str());
+        p.summary.push_str(groups[gi].summary.as_str());
     }
 
     // output directory: -o/--outdir if given; else beside the input file; stdin -> cwd
