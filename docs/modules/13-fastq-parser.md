@@ -46,6 +46,18 @@
 - IO 壳：`#[unconfined]` 的 open/read；`--stdin`/`--casava`/`--nofilter`/`--phred64`/`--dup_length`/`--nogroup`/`--expgroup`/`--kmers` 参数面
 - 错误路径：`SequenceFormatException` 对应的错误消息文本与进程行为（退出码/输出）⚠️ 实现期核对
 
+### 解析规则只有一处：`next_record`（src/main.rt）
+
+`next_record(data, pos, line_no, last)` 是唯一判断"什么是一条记录"的函数：读出 `pos` 处的记录并前移 `pos` 与行号；
+`last = false` 时，数据末尾不完整的记录返回 `None`，由调用者补数据后从同一 `pos` 重试。使用者：
+
+- `parse_into`：stdin 与并行 worker 的内存块
+- `parse_stream_rx`：普通文件与 `.gz` 的流式读取
+- `ChunkReader`：按记录边界切块；切块时已发现格式错误，因此报告的总是文件中的第一个错误，无需串行重做
+- `is_long_read_file`：抽样判断长读
+
+长度过滤、Casava 过滤与大写化同样只有一处：`add_record`。
+
 ## 5. AnTT 规约草稿
 
 ```

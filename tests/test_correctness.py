@@ -2,6 +2,7 @@
 """Regression tests for reported correctness edge cases (no Java required)."""
 import gzip
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -293,6 +294,45 @@ def main():
         ok &= check("zip holds the same files as the directory", same_zip)
         zips = [open(os.path.join(zd, d, "smoke_fastqc.zip"), "rb").read() for d in ("both", "again", "zip")]
         ok &= check("zip is reproducible", zips[0] == zips[1] == zips[2])
+
+        # 8. small odd files: a file, stdin and a pipe fed a few bytes at a time must agree
+        td = os.path.join(root, "tiny"); os.mkdir(td)
+        rnd = random.Random(8)
+        odd = []
+        for case in range(60):
+            text = ""
+            for _ in range(rnd.randrange(6)):
+                n = rnd.randrange(8)
+                rec = ["@r", "".join(rnd.choices("ACGTNacgtn", k=n)), "+", "".join(rnd.choices("!5@+I", k=n))]
+                if rnd.random() < 0.1:
+                    rec[rnd.randrange(4)] = rnd.choice(["", "X", "+", "@"])
+                for ln in rec + [""] * rnd.choice([0, 0, 1, 2]):
+                    text += ln + rnd.choice(["\n", "\r\n"])
+            tiny = text[:len(text) - rnd.choice([0, 0, 1, 2, 3])].encode()
+            got = []
+            for way in ("file", "stdin", "pipe"):
+                o = os.path.join(td, "%d%s" % (case, way)); os.mkdir(o)
+                path = os.path.join(o, "t.fastq")
+                name = "stdin:t.fastq" if way == "stdin" else path
+                if way == "file":
+                    open(path, "wb").write(tiny)
+                elif way == "pipe":
+                    os.mkfifo(path)
+                proc = subprocess.Popen([BIN, "--outdir", o, name], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                if way == "pipe":
+                    try:
+                        with open(path, "wb", buffering=0) as f:
+                            for i in range(0, len(tiny), 3):
+                                f.write(tiny[i:i + 3])
+                                time.sleep(0.0003)
+                    except BrokenPipeError:
+                        pass  # rejected before the end
+                err = proc.communicate(tiny if way == "stdin" else None, timeout=20)[1]
+                rep = os.path.join(o, "t_fastqc", "fastqc_data.txt")
+                got.append((proc.returncode, err, open(rep, "rb").read() if os.path.exists(rep) else None))
+            if not got[0] == got[1] == got[2]:
+                odd.append(tiny)
+        ok &= check("small odd files: file, stdin and slow pipe agree", not odd, repr(odd[:1]) if odd else "")
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("ALL OK" if ok else "SOME FAIL")

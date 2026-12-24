@@ -2455,8 +2455,6 @@ fn new_stats_with_adapters(adapters: &Vec<(String, Vec<u8>)>) -> Stats {
     st
 }
 
-/// 解析 FASTQ（严格 4 行制；记录之间空行跳过；seq 统一 uppercase）。
-/// 错误消息对齐 FastQC v0.13.0 的 FastQFile（行号为 1-based 的文件行号）。
 fn load_u64(data: &[u8], i: usize) -> u64 {
     (data[i] as u64)
         | ((data[i + 1] as u64) << 8)
@@ -2496,66 +2494,80 @@ fn find_newline(data: &[u8], start: usize) -> usize {
     i
 }
 
-fn uppercase_prefix(data: &mut [u8], start: usize, end: usize) {
-    let mut i = start;
-    let mut lower = false;
-    let sa = u8x32::splat(b'a');
-    let sz = u8x32::splat(b'z');
-    while i + 32 <= end {
-        let v = u8x32::from_slice(&data[i..i + 32]);
-        let mask = v.simd_ge(sa) & v.simd_le(sz);
-        if mask.any() {
-            lower = true;
-            break;
-        }
-        i += 32;
-    }
-    if !lower {
-        while i + 8 <= end {
-            let w = load_u64(data, i);
-            if (w & 0x2020202020202020u64) != 0 {
-                lower = true;
-                break;
-            }
-            i += 8;
-        }
-    }
-    if !lower {
-        while i < end {
-            let b = data[i];
-            if b >= b'a' && b <= b'z' {
-                lower = true;
-                break;
-            }
-            i += 1;
-        }
-    }
-    if lower {
-        for j in start..end {
-            let b = data[j];
-            if b >= b'a' && b <= b'z' {
-                data[j] = b - 32;
-            }
-        }
-    }
-}
-
-fn next_line_bounds(data: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
-    if *pos >= data.len() {
+/// The line at `start`: where its text ends (without "\n" or "\r\n") and where the next one starts.
+/// None at the end of the data, or if the line may go on in data still to come (`last` is false).
+#[inline(always)]
+fn line_at(data: &[u8], start: usize, last: bool) -> Option<(usize, usize)> {
+    if start >= data.len() {
         return None;
     }
-    let start = *pos;
     let j = find_newline(data, start);
+    if j >= data.len() && !last {
+        return None;
+    }
     let mut end = j;
     if end > start && data[end - 1] == b'\r' {
         end -= 1;
     }
-    if j < data.len() {
-        *pos = j + 1;
-    } else {
-        *pos = data.len();
+    Some((end, if j < data.len() { j + 1 } else { j }))
+}
+
+/// Start and end of each line of a record that is used.
+struct Record {
+    head: (usize, usize),
+    seq: (usize, usize),
+    qual: (usize, usize),
+}
+
+/// The only FASTQ rule: blank lines, then exactly four lines, as in FastQC's FastQFile.
+/// Reads the record at `pos` and moves `pos` and `line_no` (lines read so far) past it.
+/// None means that no whole record is left: the end if `last`, else the caller adds data
+/// after `pos` and asks again. Every way of reading a file goes through this function.
+#[inline(always)]
+fn next_record(data: &[u8], pos: &mut usize, line_no: &mut u64, last: bool) -> Result<Option<Record>, String> {
+    let (head_end, seq_at) = loop {
+        match line_at(data, *pos, last) {
+            None => return Ok(None),
+            Some((end, next)) => {
+                if end > *pos {
+                    break (end, next);
+                }
+                *pos = next;
+                *line_no += 1;
+            }
+        }
+    };
+    if data[*pos] != b'@' {
+        return Err(format!("ID line didn't start with '@' at line {}", *line_no + 1));
     }
-    Some((start, end))
+    let (seq_end, mid_at) = match line_at(data, seq_at, last) {
+        Some(x) => x,
+        None => return cut_record(last),
+    };
+    let (mid_end, qual_at) = match line_at(data, mid_at, last) {
+        Some(x) => x,
+        None => return cut_record(last),
+    };
+    if mid_end == mid_at || data[mid_at] != b'+' {
+        let mid_s = String::from_utf8(data[mid_at..mid_end].to_vec()).unwrap_or(String::new());
+        return Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, *line_no + 3));
+    }
+    let (qual_end, next) = match line_at(data, qual_at, last) {
+        Some(x) => x,
+        None => return cut_record(last),
+    };
+    let head_at = *pos;
+    *pos = next;
+    *line_no += 4;
+    Ok(Some(Record { head: (head_at, head_end), seq: (seq_at, seq_end), qual: (qual_at, qual_end) }))
+}
+
+fn cut_record(last: bool) -> Result<Option<Record>, String> {
+    if last {
+        Err(String::from(TRUNC_MSG))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Chunk-parallel record fold: integer-additive base/quality/position/adapter
@@ -2719,91 +2731,6 @@ fn add_record_chunk(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], dup_
     add_adapter_record(st, seq);
 }
 
-fn parse_into(st: &mut Stats, data: &mut [u8], groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool, base_line: u64) -> Result<(), String> {
-    let mut pos = 0usize;
-    let mut line_no: u64 = base_line;
-    loop {
-        let mut hstart = 0usize;
-        let mut hend = 0usize;
-        let mut got = false;
-        loop {
-            match next_line_bounds(data, &mut pos) {
-                None => return Ok(()),
-                Some((s, e)) => {
-                    line_no += 1;
-                    if e > s {
-                        hstart = s;
-                        hend = e;
-                        got = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if data[hstart] != b'@' {
-            return Err(format!("ID line didn't start with '@' at line {}", line_no));
-        }
-        let (ss, se) = match next_line_bounds(data, &mut pos) {
-            None => return Err(String::from(TRUNC_MSG)),
-            Some(x) => {
-                line_no += 1;
-                x
-            }
-        };
-        let seq_len = se - ss;
-        let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
-        if st.adapter_bp {
-            if dup_len > up_len {
-                up_len = dup_len;
-            }
-            if kmers_on && up_len < 500 {
-                up_len = 500;
-            }
-            if up_len > se - ss {
-                up_len = se - ss;
-            }
-        }
-        uppercase_prefix(data, ss, ss + up_len);
-        let (ms, me) = match next_line_bounds(data, &mut pos) {
-            None => return Err(String::from(TRUNC_MSG)),
-            Some(x) => {
-                line_no += 1;
-                x
-            }
-        };
-        if me == ms || data[ms] != b'+' {
-            let mid_s = String::from_utf8(data[ms..me].to_vec()).unwrap_or(String::new());
-            return Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, line_no));
-        }
-        let (qs, qe) = match next_line_bounds(data, &mut pos) {
-            None => return Err(String::from(TRUNC_MSG)),
-            Some(x) => {
-                line_no += 1;
-                x
-            }
-        };
-        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
-            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
-        {
-            // length-filtered reads are ignored by all modules; all 4 lines are consumed
-            continue;
-        }
-        let mut filtered = false;
-        if casava_filter && find_subslice(&data[hstart..hend], b":Y:").is_some() {
-            filtered = true;
-        }
-        if groups == 0 {
-            add_record_seq(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered);
-        } else if groups == 32 {
-            add_record_chunk(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], dup_len, filtered);
-        } else {
-            add_record_subset_simple(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered, groups);
-        }
-    }
-}
-
-
-
 fn has_lower_prefix(data: &[u8], end: usize) -> bool {
     let e = if end > data.len() { data.len() } else { end };
     let sa = u8x32::splat(b'a');
@@ -2826,7 +2753,7 @@ fn has_lower_prefix(data: &[u8], end: usize) -> bool {
     false
 }
 
-fn dispatch_record_raw(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool, groups: u8) {
+fn dispatch_record(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool, groups: u8) {
     if groups == 0 {
         add_record_seq(st, header, seq, qual, kmers_on, dup_len, filtered);
     } else if groups == 32 {
@@ -2836,210 +2763,106 @@ fn dispatch_record_raw(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], k
     }
 }
 
-fn add_record_shared(st: &mut Stats, header: &[u8], raw_seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool, groups: u8, up_len: usize) {
-    if has_lower_prefix(raw_seq, up_len) {
-        let mut tmp = raw_seq.to_vec();
-        uppercase_prefix(tmp.as_mut_slice(), 0, up_len);
-        dispatch_record_raw(st, header, tmp.as_slice(), qual, kmers_on, dup_len, filtered, groups);
+/// Applies the length and Casava filters, and counts the record in upper case.
+#[inline(always)]
+fn add_record(st: &mut Stats, data: &[u8], rec: &Record, groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool) {
+    let header = &data[rec.head.0..rec.head.1];
+    let seq = &data[rec.seq.0..rec.seq.1];
+    let qual = &data[rec.qual.0..rec.qual.1];
+    let seq_len = seq.len() as u64;
+    if (st.min_filter > 0 && seq_len < st.min_filter) || (st.max_filter > 0 && seq_len > st.max_filter) {
+        return;
+    }
+    let filtered = casava_filter && find_subslice(header, b":Y:").is_some();
+    // Base counts and the default adapter search take either case; the rest needs this prefix.
+    let mut up_len = seq.len();
+    if st.adapter_bp {
+        let mut need = if dup_len > 50 { dup_len } else { 50 };
+        if kmers_on && need < 500 {
+            need = 500;
+        }
+        if need < up_len {
+            up_len = need;
+        }
+    }
+    if has_lower_prefix(seq, up_len) {
+        let mut upper = seq.to_vec();
+        for i in 0..up_len {
+            let b = upper[i];
+            if b >= b'a' && b <= b'z' {
+                upper[i] = b - 32;
+            }
+        }
+        dispatch_record(st, header, upper.as_slice(), qual, kmers_on, dup_len, filtered, groups);
     } else {
-        dispatch_record_raw(st, header, raw_seq, qual, kmers_on, dup_len, filtered, groups);
+        dispatch_record(st, header, seq, qual, kmers_on, dup_len, filtered, groups);
     }
 }
 
-fn parse_into_shared(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool, base_line: u64) -> Result<(), String> {
+/// Counts all records of `data`, which starts after line `base_line` of the file.
+fn parse_into(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool, base_line: u64) -> Result<(), String> {
     let mut pos = 0usize;
     let mut line_no: u64 = base_line;
-    loop {
-        let mut hstart = 0usize;
-        let mut hend = 0usize;
-        let mut got = false;
-        loop {
-            match next_line_bounds(data, &mut pos) {
-                None => return Ok(()),
-                Some((s, e)) => {
-                    line_no += 1;
-                    if e > s {
-                        hstart = s;
-                        hend = e;
-                        got = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if data[hstart] != b'@' {
-            return Err(format!("ID line didn't start with '@' at line {}", line_no));
-        }
-        let (ss, se) = match next_line_bounds(data, &mut pos) {
-            None => return Err(String::from(TRUNC_MSG)),
-            Some(x) => {
-                line_no += 1;
-                x
-            }
-        };
-        let seq_len = se - ss;
-        let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
-        if st.adapter_bp {
-            if dup_len > up_len {
-                up_len = dup_len;
-            }
-            if kmers_on && up_len < 500 {
-                up_len = 500;
-            }
-            if up_len > se - ss {
-                up_len = se - ss;
-            }
-        }
-        let (ms, me) = match next_line_bounds(data, &mut pos) {
-            None => return Err(String::from(TRUNC_MSG)),
-            Some(x) => {
-                line_no += 1;
-                x
-            }
-        };
-        if me == ms || data[ms] != b'+' {
-            let mid_s = String::from_utf8(data[ms..me].to_vec()).unwrap_or(String::new());
-            return Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, line_no));
-        }
-        let (qs, qe) = match next_line_bounds(data, &mut pos) {
-            None => return Err(String::from(TRUNC_MSG)),
-            Some(x) => {
-                line_no += 1;
-                x
-            }
-        };
-        if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
-            || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
-        {
-            // length-filtered reads are ignored by all modules; all 4 lines are consumed
-            continue;
-        }
-        let mut filtered = false;
-        if casava_filter && find_subslice(&data[hstart..hend], b":Y:").is_some() {
-            filtered = true;
-        }
-        add_record_shared(st, &data[hstart..hend], &data[ss..se], &data[qs..qe], kmers_on, dup_len, filtered, groups, up_len);
+    while let Some(rec) = next_record(data, &mut pos, &mut line_no, true)? {
+        add_record(st, data, &rec, groups, kmers_on, dup_len, casava_filter);
     }
+    Ok(())
 }
 
+const READ_SIZE: usize = 4 * 1024 * 1024;
+const READ_ERR: &str = "I/O error reading input file";
+
+/// Cuts a file into chunks of whole records.
 struct ChunkReader {
     file: std::fs::File,
-    raw: Vec<u8>,
-    raw_pos: usize,
-    raw_len: usize,
-    eof: bool,
-    cur: Vec<u8>,
+    buf: Vec<u8>,
     line_no: u64,
-    cur_start_line: u64,
-    line_has: bool,
-    record_line: u8,
     target: usize,
-    done: bool,
+    eof: bool,
 }
 
 impl ChunkReader {
     fn new(file: std::fs::File, target: usize) -> ChunkReader {
         ChunkReader {
             file: file,
-            raw: vec![0u8; 4 * 1024 * 1024],
-            raw_pos: 0,
-            raw_len: 0,
-            eof: false,
-            cur: Vec::with_capacity(target + 65536),
+            buf: Vec::with_capacity(target + READ_SIZE),
             line_no: 0,
-            cur_start_line: 0,
-            line_has: false,
-            record_line: 0,
             target: target,
-            done: false,
+            eof: false,
         }
     }
 
-    fn next_chunk(&mut self) -> Result<Option<(Vec<u8>, u64)>, ()> {
-        if self.done {
-            return Ok(None);
-        }
+    /// The next chunk and the number of lines before it. Its records are known to be valid.
+    fn next_chunk(&mut self) -> Result<Option<(Vec<u8>, u64)>, String> {
+        let first_line = self.line_no;
+        let mut pos = 0usize;
         loop {
-            if self.raw_pos < self.raw_len {
-                let n = self.raw_len;
-                let p = self.raw_pos;
-                let j = find_newline(self.raw.as_slice(), p);
-                if j < n {
-                    let empty_line = !self.line_has
-                        && (j == p || (j == p + 1 && self.raw[p] == b'\r'));
-                    let endj = j + 1;
-                    self.cur.extend_from_slice(&self.raw[p..endj]);
-                    self.raw_pos = endj;
-                    self.line_has = false;
-                    self.line_no += 1;
-                    if empty_line && self.record_line == 0 {
-                        // Blank lines between records: count file line but not one of the 4 record lines.
-                        continue;
-                    }
-                    self.record_line += 1;
-                    if self.record_line == 4 {
-                        self.record_line = 0;
-                        if self.cur.len() >= self.target {
-                            let chunk = std::mem::take(&mut self.cur);
-                            self.cur = Vec::with_capacity(self.target + 65536);
-                            let start = self.cur_start_line;
-                            self.cur_start_line = self.line_no;
-                            return Ok(Some((chunk, start)));
-                        }
-                    }
-                } else {
-                    let mut has = false;
-                    let mut k = p;
-                    while k < n {
-                        if self.raw[k] != b'\r' {
-                            has = true;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    if has {
-                        self.line_has = true;
-                    }
-                    self.cur.extend_from_slice(&self.raw[p..n]);
-                    self.raw_pos = n;
-                }
-            } else {
-                if self.eof {
-                    if self.line_has {
-                        self.line_no += 1;
-                        self.record_line += 1;
-                        if self.record_line == 4 {
-                            self.record_line = 0;
-                        }
-                    }
-                    if self.record_line != 0 {
-                        self.done = true;
-                        return Err(());
-                    }
-                    self.done = true;
-                    if self.cur.len() == 0 {
-                        return Ok(None);
-                    }
-                    let chunk = std::mem::take(&mut self.cur);
-                    let start = self.cur_start_line;
-                    self.cur_start_line = self.line_no;
-                    return Ok(Some((chunk, start)));
-                }
-                match self.file.read(self.raw.as_mut_slice()) {
-                    Ok(0) => {
-                        self.eof = true;
-                    }
-                    Ok(k) => {
-                        self.raw_pos = 0;
-                        self.raw_len = k;
-                    }
-                    Err(_) => {
-                        self.done = true;
-                        return Err(());
-                    }
+            while pos < self.target {
+                if next_record(self.buf.as_slice(), &mut pos, &mut self.line_no, self.eof)?.is_none() {
+                    break;
                 }
             }
+            if pos >= self.target || self.eof {
+                break;
+            }
+            let old = self.buf.len();
+            self.buf.resize(old + READ_SIZE, 0);
+            match self.file.read(&mut self.buf[old..]) {
+                Ok(n) => {
+                    self.buf.truncate(old + n);
+                    self.eof = n == 0;
+                }
+                Err(_) => return Err(String::from(READ_ERR)),
+            }
         }
+        if pos == 0 {
+            return Ok(None);
+        }
+        let mut rest: Vec<u8> = Vec::with_capacity(self.target + READ_SIZE);
+        rest.extend_from_slice(&self.buf[pos..]);
+        let mut chunk = std::mem::replace(&mut self.buf, rest);
+        chunk.truncate(pos);
+        Ok(Some((chunk, first_line)))
     }
 }
 
@@ -3215,75 +3038,30 @@ fn is_long_read_file(path: &str) -> bool {
     if n == 0 {
         return false;
     }
-    let slice = buf.as_slice();
     let mut pos = 0usize;
-    let mut record_line = 0u8;
-    let mut seq_total: u64 = 0;
-    let mut seq_count: u64 = 0;
-    while pos < n {
-        let j = find_newline(slice, pos);
-        if j >= n {
-            break;
-        }
-        let line_start = pos;
-        let mut end = j;
-        if end > line_start && slice[end - 1] == b'\r' {
-            end -= 1;
-        }
-        let empty = end == line_start;
-        pos = j + 1;
-        if empty && record_line == 0 {
-            continue;
-        }
-        if record_line == 1 {
-            seq_total += (end - line_start) as u64;
-            seq_count += 1;
-        }
-        record_line += 1;
-        if record_line == 4 {
-            record_line = 0;
-        }
+    let mut line_no: u64 = 0;
+    let mut bases: u64 = 0;
+    let mut reads: u64 = 0;
+    while let Ok(Some(rec)) = next_record(&buf[..n], &mut pos, &mut line_no, false) {
+        bases += (rec.seq.1 - rec.seq.0) as u64;
+        reads += 1;
     }
-    if seq_count == 0 {
-        return false;
+    if reads == 0 {
+        // Not even one whole record fits.
+        return n == buf.len();
     }
-    seq_total > 512u64 * seq_count
+    bases > 512u64 * reads
 }
 
 fn drain_gc_results(
-    res_rx: &std::sync::mpsc::Receiver<(usize, Vec<u64>, Result<(), String>)>,
+    res_rx: &std::sync::mpsc::Receiver<(usize, Vec<u64>)>,
     fin: &mut Stats,
     pending: &mut Vec<(usize, Vec<u64>)>,
     next_gc: &mut usize,
-    first_err: &mut Option<(usize, String)>,
 ) {
     loop {
         match res_rx.try_recv() {
-            Ok(item) => {
-                let ci = item.0;
-                let gc = item.1;
-                match item.2 {
-                    Ok(()) => {
-                        pending.push((ci, gc));
-                    }
-                    Err(e) => {
-                        let mut take = false;
-                        match first_err {
-                            None => {
-                                take = true;
-                            }
-                            Some(prev) => {
-                                if ci < prev.0 {
-                                    take = true;
-                                }
-                            }
-                        }
-                        if take {
-                            *first_err = Some((ci, e));
-                        }
-                    }
-                }
-            }
+            Ok(item) => pending.push(item),
             Err(_) => break,
         }
     }
@@ -3344,7 +3122,7 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                     Ok(job) => {
                         let buf = job.0;
                         let base_line = job.1;
-                        match parse_into_shared(&mut sst, buf.as_slice(), 8 | 16, kmers_on, dup_len, casava_filter, base_line) {
+                        match parse_into(&mut sst, buf.as_slice(), 8 | 16, kmers_on, dup_len, casava_filter, base_line) {
                             Ok(()) => {}
                             Err(e) => {
                                 res = Err(e);
@@ -3356,15 +3134,15 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
             }
             (sst, res)
         });
-        let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Vec<u64>, Result<(), String>)>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, Vec<u64>)>();
         let mut job_txs: Vec<std::sync::mpsc::SyncSender<(usize, Arc<Vec<u8>>, u64)>> = Vec::new();
-        let mut worker_handles: Vec<std::thread::JoinHandle<Stats>> = Vec::new();
+        let mut worker_handles: Vec<std::thread::JoinHandle<Result<Stats, String>>> = Vec::new();
         for _wi in 0..chunk_workers {
             let (jtx, jrx) = std::sync::mpsc::sync_channel::<(usize, Arc<Vec<u8>>, u64)>(2);
             let ad = clone_adapters(adapter_defs);
             let lim = clone_limits(limits);
             let rtx = res_tx.clone();
-            let h = std::thread::spawn(move || -> Stats {
+            let h = std::thread::spawn(move || -> Result<Stats, String> {
                 let mut wst = new_stats_with_adapters(&ad);
                 wst.limits = lim;
                 wst.min_filter = min_filter;
@@ -3375,9 +3153,9 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                             let idx = job.0;
                             let buf = job.1;
                             let base_line = job.2;
-                            let res = parse_into_shared(&mut wst, buf.as_slice(), 32, kmers_on, dup_len, casava_filter, base_line);
+                            parse_into(&mut wst, buf.as_slice(), 32, kmers_on, dup_len, casava_filter, base_line)?;
                             let gc = std::mem::take(&mut wst.gc_pairs);
-                            if rtx.send((idx, gc, res)).is_err() {
+                            if rtx.send((idx, gc)).is_err() {
                                 break;
                             }
                         }
@@ -3385,7 +3163,7 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                     }
                 }
                 flush_vbase(&mut wst);
-                wst
+                Ok(wst)
             });
             job_txs.push(jtx);
             worker_handles.push(h);
@@ -3397,26 +3175,25 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
         fin.max_filter = max_filter;
         let mut pending_gc: Vec<(usize, Vec<u64>)> = Vec::new();
         let mut next_gc = 0usize;
-        let mut first_err: Option<(usize, String)> = None;
         let mut chunk_idx = 0usize;
         let mut rr = 0usize;
-        let mut fallback = false;
-        let mut dispatch_err: Option<String> = None;
+        let mut failure: Option<String> = None;
         loop {
             match reader.next_chunk() {
                 Ok(None) => break,
-                Err(()) => {
-                    fallback = true;
+                Err(e) => {
+                    // The chunks before are valid, so this is the first error of the file.
+                    failure = Some(e);
                     break;
                 }
                 Ok(Some((chunk, start_line))) => {
                     let arc = Arc::new(chunk);
                     if side_tx.send((arc.clone(), start_line)).is_err() {
-                        dispatch_err = Some(String::from("sidecar worker closed unexpectedly"));
+                        failure = Some(String::from("sidecar worker closed unexpectedly"));
                         break;
                     }
                     if job_txs[rr].send((chunk_idx, arc, start_line)).is_err() {
-                        dispatch_err = Some(String::from("chunk worker closed unexpectedly"));
+                        failure = Some(String::from("chunk worker closed unexpectedly"));
                         break;
                     }
                     rr += 1;
@@ -3424,10 +3201,7 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
                         rr = 0;
                     }
                     chunk_idx += 1;
-                    drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
-                    if first_err.is_some() {
-                        break;
-                    }
+                    drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc);
                 }
             }
         }
@@ -3441,39 +3215,15 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
         while worker_handles.len() > 0 {
             let h = worker_handles.remove(0);
             match h.join() {
-                Ok(w) => worker_stats.push(w),
-                Err(_) => {
-                    if dispatch_err.is_none() {
-                        dispatch_err = Some(String::from("chunk worker panicked"));
-                    }
-                }
+                Ok(Ok(w)) => worker_stats.push(w),
+                Ok(Err(e)) => failure = Some(e),
+                Err(_) => failure = Some(String::from("chunk worker panicked")),
             }
         }
-        drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc, &mut first_err);
-        if fallback {
-            let mut wst = new_stats_with_adapters(adapter_defs);
-            wst.limits = clone_limits(limits);
-            wst.min_filter = min_filter;
-            wst.max_filter = max_filter;
-            let f2 = match fs::File::open(path) {
-                Ok(x) => x,
-                Err(_) => return Err(format!("[ERROR] File {} doesn't exist", path)),
-            };
-            parse_stream_file(&mut wst, f2, Vec::new(), 0, kmers_on, dup_len, casava_filter)?;
-            return Ok(wst);
+        if let Some(e) = failure {
+            return Err(e);
         }
-        if first_err.is_some() {
-            match first_err {
-                Some((_ci, e)) => return Err(e),
-                None => {}
-            }
-        }
-        if dispatch_err.is_some() {
-            match dispatch_err {
-                Some(e) => return Err(e),
-                None => {}
-            }
-        }
+        drain_gc_results(&res_rx, &mut fin, &mut pending_gc, &mut next_gc);
         while worker_stats.len() > 0 {
             let mut w = worker_stats.remove(0);
             merge_chunk_into(&mut fin, &mut w);
@@ -3503,147 +3253,29 @@ fn run_chunk_parallel_stats(path: &str, adapter_defs: &Vec<(String, Vec<u8>)>, l
 
 fn parse_stream_rx(st: &mut Stats, rx: std::sync::mpsc::Receiver<(Vec<u8>, usize)>, free_tx: std::sync::mpsc::SyncSender<Vec<u8>>, prefix: Vec<u8>, groups: u8, kmers_on: bool, dup_len: usize, casava_filter: bool) -> Result<(), String> {
     let mut buffer: Vec<u8> = prefix;
-    let mut pos = 0usize;
-    let mut eof = false;
     let mut line_no: u64 = 0;
-    let mut state: u8 = 0;
-    let mut hstart = 0usize;
-    let mut hend = 0usize;
-    let mut ss = 0usize;
-    let mut se = 0usize;
-    let mut res: Result<(), String> = Ok(());
-    let mut failed = false;
+    let mut eof = false;
     loop {
-        loop {
-            if pos >= buffer.len() {
-                if eof {
-                    if state == 0 {
-                        break;
-                    } else {
-                        res = Err(String::from(TRUNC_MSG));
-                        failed = true;
-                        break;
-                    }
-                }
-                break;
-            }
-            let start = pos;
-            let j = find_newline(buffer.as_slice(), start);
-            if j >= buffer.len() && !eof {
-                break;
-            }
-            let mut end = j;
-            if end > start && buffer[end - 1] == b'\r' {
-                end -= 1;
-            }
-            let next_pos = if j < buffer.len() { j + 1 } else { buffer.len() };
-            if state == 0 {
-                line_no += 1;
-                if end == start {
-                    pos = next_pos;
-                    continue;
-                }
-                if buffer[start] != b'@' {
-                    res = Err(format!("ID line didn't start with '@' at line {}", line_no));
-                    failed = true;
-                    break;
-                }
-                hstart = start;
-                hend = end;
-                pos = next_pos;
-                state = 1;
-            } else if state == 1 {
-                line_no += 1;
-                ss = start;
-                se = end;
-                pos = next_pos;
-                state = 2;
-            } else if state == 2 {
-                line_no += 1;
-                if end == start || buffer[start] != b'+' {
-                    let mid_s = String::from_utf8(buffer[start..end].to_vec()).unwrap_or(String::new());
-                    res = Err(format!("Midline '{}' didn't start with '+' at {}", mid_s, line_no));
-                    failed = true;
-                    break;
-                }
-                pos = next_pos;
-                state = 3;
-            } else {
-                line_no += 1;
-                let qs = start;
-                let qe = end;
-                pos = next_pos;
-                state = 0;
-                let seq_len = se - ss;
-                if (st.min_filter > 0 && (seq_len as u64) < st.min_filter)
-                    || (st.max_filter > 0 && (seq_len as u64) > st.max_filter)
-                {
-                    continue;
-                }
-                let mut up_len = if st.adapter_bp { 50usize } else { se - ss };
-                if st.adapter_bp {
-                    if dup_len > up_len {
-                        up_len = dup_len;
-                    }
-                    if kmers_on && up_len < 500 {
-                        up_len = 500;
-                    }
-                    if up_len > se - ss {
-                        up_len = se - ss;
-                    }
-                }
-                uppercase_prefix(buffer.as_mut_slice(), ss, ss + up_len);
-                let mut filtered = false;
-                if casava_filter && find_subslice(&buffer[hstart..hend], b":Y:").is_some() {
-                    filtered = true;
-                }
-                if groups == 0 {
-                    add_record_seq(st, &buffer[hstart..hend], &buffer[ss..se], &buffer[qs..qe], kmers_on, dup_len, filtered);
-                } else {
-                    add_record_subset_simple(st, &buffer[hstart..hend], &buffer[ss..se], &buffer[qs..qe], kmers_on, dup_len, filtered, groups);
-                }
-            }
-        }
-        if failed {
-            // Close both channel endpoints so a reader blocked on send/recv exits.
-            drop(rx);
-            drop(free_tx);
-            return res;
-        }
-        if eof && state == 0 && pos >= buffer.len() {
-            break;
-        }
-        let keep_from = if state == 0 { pos } else { hstart };
-        if keep_from > 0 && keep_from <= buffer.len() {
-            let mut nb: Vec<u8> = Vec::new();
-            nb.extend_from_slice(&buffer[keep_from..]);
-            buffer = nb;
-            if state != 0 {
-                hstart -= keep_from;
-                hend -= keep_from;
-            }
-            if state >= 2 {
-                ss -= keep_from;
-                se -= keep_from;
-            }
-            pos -= keep_from;
+        let mut pos = 0usize;
+        // An error returns and so closes both channels, which ends a reader blocked on them.
+        while let Some(rec) = next_record(buffer.as_slice(), &mut pos, &mut line_no, eof)? {
+            add_record(st, buffer.as_slice(), &rec, groups, kmers_on, dup_len, casava_filter);
         }
         if eof {
-            continue;
+            return Ok(());
         }
+        let rest = buffer[pos..].to_vec();
+        buffer = rest;
         match rx.recv() {
             Ok(pair) => {
-                let chunk = pair.0;
-                let n = pair.1;
-                buffer.extend_from_slice(&chunk[0..n]);
-                let _ = free_tx.send(chunk);
+                buffer.extend_from_slice(&pair.0[0..pair.1]);
+                let _ = free_tx.send(pair.0);
             }
             Err(_) => {
                 eof = true;
             }
         }
     }
-    Ok(())
 }
 
 
@@ -3667,7 +3299,7 @@ fn parse_stream_file(st: &mut Stats, file: std::fs::File, prefix: Vec<u8>, group
                         break;
                     }
                 }
-                Err(_) => return Err(String::from("I/O error reading input file")),
+                Err(_) => return Err(String::from(READ_ERR)),
             }
         }
         Ok(())
@@ -4964,7 +4596,7 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
             } else {
                 decoded = data;
             }
-            match parse_into(&mut st, decoded.as_mut_slice(), 0, do_kmers, opts.dup_length, casava_filter, 0) {
+            match parse_into(&mut st, decoded.as_slice(), 0, do_kmers, opts.dup_length, casava_filter, 0) {
                 Ok(_) => {}
                 Err(msg) => {
                     eprintln!("Failed to process file {}", display_name);
