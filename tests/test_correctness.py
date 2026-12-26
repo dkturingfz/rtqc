@@ -381,6 +381,87 @@ def main():
             if not got[0] == got[1] == got[2]:
                 odd.append(tiny)
         ok &= check("small odd files: file, stdin and slow pipe agree", not odd, repr(odd[:1]) if odd else "")
+
+        # 9. a quality byte that is not ASCII is an error in every path, also where it would not leave the table
+        qd = os.path.join(root, "qual"); os.mkdir(qd)
+        p = os.path.join(qd, "q.fastq")
+        for name, n, count, t in [("short", 100, 50, "1"), ("long", 600, 50, "1"),
+                                  ("short, chunks", 100, 9_000, "4"), ("long, chunks", 600, 2_000, "4")]:
+            rec = b"@r\n" + b"A" * n + b"\n+\n" + b"I" * n + b"\n"
+            for where, qual in [("first", b"\x85" + b"I" * (n - 1)), ("last", b"I" * (n - 1) + b"\xff"),
+                                ("all", b"\xc8" * n)]:
+                open(p, "wb").write(rec * count + rec.replace(b"I" * n, qual) + rec)
+                r = run(["-t", t, "--outdir", qd, p])
+                ok &= check("bad quality byte, %s, %s: rejected" % (name, where),
+                            r.returncode == 1 and b"not ASCII" in r.stderr and os.listdir(qd) == ["q.fastq"],
+                            "rc=%d %r" % (r.returncode, r.stderr[-100:]))
+        open(p, "wb").write(b"@r\nACGT\n+\nII\x7fI\n")
+        ok &= check("the highest ASCII quality still passes", run(["--outdir", qd, p]).returncode == 0)
+
+        # 10. a file named .gz has to be gzip; other names, and stdin under any name, go by what they hold
+        nd = os.path.join(root, "names"); os.mkdir(nd)
+        packed = gzip.compress(raw)
+        for name, data, want in [("a.fastq.gz", packed, 0), ("b.fastq.GZ", packed, 0), ("c.fastq", packed, 0),
+                                 ("d.fastq.gz", b"", 1), ("e.fastq.GZ", raw, 1), ("f.fastq.gz", b"\0\0" + packed[2:], 1),
+                                 ("sample_g.z", raw, 0)]:
+            p = os.path.join(nd, name)
+            open(p, "wb").write(data)
+            r = run(["--outdir", nd, p])
+            ok &= check("%s of %d bytes: exit %d" % (name, len(data), want),
+                        r.returncode == want and (want == 0 or b"gzip data" in r.stderr), "rc=%d" % r.returncode)
+        got = []
+        for data in (raw, packed):
+            r = run(["--outdir", nd, "stdin:s.fastq.gz"], input=data)
+            got.append((r.returncode, open(os.path.join(nd, "s_fastqc", "fastqc_data.txt"), "rb").read()))
+        ok &= check("stdin:NAME.gz takes text and gzip", got[0] == got[1] and got[0][0] == 0)
+
+        # 11. stdin is streamed. A small parent, since a child's peak starts at its parent's.
+        big = os.path.join(root, "big.gz")
+        open(big, "wb").write(gzip.compress(raw * (200_000_000 // len(raw)), 1))
+        peak = subprocess.run([sys.executable, "-I", "-c", """if 1:
+            import os, subprocess, sys
+            p = subprocess.Popen(sys.argv[2:], stdin=open(sys.argv[1], "rb"))
+            _, status, usage = os.wait4(p.pid, 0)
+            print(status, usage.ru_maxrss // 1024)""", big, BIN, "--outdir", nd, "stdin:big.fastq"],
+            capture_output=True, timeout=60).stdout.split()
+        ok &= check("200 MB of text on stdin takes under 100 MB", peak[0] == b"0" and int(peak[1]) < 100, repr(peak))
+
+        # 12. bad option values are errors
+        missing = os.path.join(root, "missing.txt")
+        for opts, want in [(["-a", missing], 1), (["-c", missing], 1), (["-a", root], 1), (["-c", root], 1),
+                           (["-t", "abc"], 2), (["-t", "2x"], 2), (["-t", "-1"], 2), (["-t", ""], 2),
+                           (["-t", "99999999999999999999"], 2), (["--dup_length", "10abc"], 2),
+                           (["--min_length", "99999999999999999999"], 1),
+                           (["-t", "2"], 0), (["--dup_length", "30"], 0)]:
+            r = run(["--outdir", nd] + opts + [smoke])
+            ok &= check("%s: exit %d" % (" ".join(opts).replace(root, "DIR"), want), r.returncode == want,
+                        "rc=%d %r" % (r.returncode, r.stderr[-100:]))
+        for opt in ["-a", "-c", "-t", "--dup_length"]:
+            r = run(["--outdir", nd, smoke, opt])
+            ok &= check(opt + " without a value: exit 2", r.returncode == 2, "rc=%d" % r.returncode)
+
+        # 13. -a and -c are used, and as in FastQC lowercase matches as a contaminant but not as an adapter
+        lists = os.path.join(root, "list.txt")
+        p = os.path.join(nd, "ad.fastq")
+        open(p, "w").write("@r\nACGTACGTACAGATCGGAAGAGACGTACGTACGTACGTACGT\n+\n%s\n" % ("I" * 42) * 100)
+        rep = os.path.join(nd, "ad_fastqc", "fastqc_data.txt")
+        for seq, want in [("AGATCGGAAGAG", "100.0"), ("AGATCGGAAG", "100.0"), ("agatcggaagag", "0.0"), ("agatcggaag", "0.0")]:
+            open(lists, "w").write("# a comment\nMine\t%s\n" % seq)
+            r = run(["--outdir", nd, "-a", lists, p])
+            part = open(rep).read().split(">>Adapter Content")[1].split("\n>>END")[0].split("\n")
+            ok &= check("-a with %s: %s%%" % (seq, want), r.returncode == 0 and part[1] == "#Position\tMine"
+                        and part[-1].split("\t")[1] == want, repr(part[-1]))
+        for seq in ["ACGTACGTACAGATCGGAAGAGACGTACGT", "acgtacgtacagatcggaagagacgtacgt"]:
+            open(lists, "w").write("Mine\t%s\n" % seq)
+            r = run(["--outdir", nd, "-c", lists, p])
+            ok &= check("-c with " + seq[:4] + " finds it", r.returncode == 0 and "Mine (100% over 30bp)" in open(rep).read())
+
+        # 14. a report file that can't be written is an error
+        for name in ["fastqc_data.txt", "summary.txt", "fastqc.fo"]:
+            od = os.path.join(root, "blocked_" + name)
+            os.makedirs(os.path.join(od, "smoke_fastqc", name))
+            r = run(["--outdir", od, smoke])
+            ok &= check(name + " can't be written: exit 1", r.returncode == 1 and name.encode() in r.stderr, "rc=%d" % r.returncode)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("ALL OK" if ok else "SOME FAIL")

@@ -62,21 +62,3 @@ impl<R: Read> Reader<R> {
         Ok(wrote)
     }
 }
-
-/// The whole of a gzip file in memory, or None if it is invalid.
-pub fn decode_all(data: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = Reader::new(data, Vec::new());
-    let mut out: Vec<u8> = Vec::new();
-    let mut filled = 0usize;
-    loop {
-        // Twice as much each time, from 1 MiB.
-        out.resize(if filled == 0 { 1 << 20 } else { 2 * filled }, 0);
-        match reader.read(&mut out[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => return None,
-        }
-    }
-    out.truncate(filled);
-    Some(out)
-}

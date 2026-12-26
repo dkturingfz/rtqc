@@ -137,19 +137,7 @@ fn format_length(original: u64) -> String {
 // ───────────────────────── gzip 解压（复用 Rattle 已验证 inflate） ─────────────────────────
 
 fn ends_with_gz(path: &str) -> bool {
-    let b = path.as_bytes();
-    if b.len() < 3 {
-        return false;
-    }
-    let mut c1 = b[b.len() - 3];
-    let mut c2 = b[b.len() - 2];
-    if c1 >= b'A' && c1 <= b'Z' {
-        c1 += 32;
-    }
-    if c2 >= b'A' && c2 <= b'Z' {
-        c2 += 32;
-    }
-    b[b.len() - 1] == b'z' && c1 == b'g' && c2 == b'.'
+    path.len() >= 3 && path.as_bytes()[path.len() - 3..].eq_ignore_ascii_case(b".gz")
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -489,6 +477,7 @@ struct Stats {
     cg: u64,
     ct: u64,
     lowest_char: usize,
+    bad_qual: usize,          // a quality byte that is not ASCII, or 0
     qual_flat: Vec<u64>,      // [pos * QUAL_MAX + char]
     qual_bins: Vec<u16>,      // compact hot-path bins: [pos * 128 + char]
     qual_bins_pending: u32,   // reads accumulated into qual_bins
@@ -558,6 +547,7 @@ fn new_stats() -> Stats {
         cg: 0,
         ct: 0,
         lowest_char: 1000,
+        bad_qual: 0,
         qual_flat: Vec::new(),
         qual_bins: Vec::new(),
         qual_bins_pending: 0,
@@ -1554,20 +1544,13 @@ fn parse_tsv_two_columns(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     result
 }
 
-fn build_contaminants_from_file(path: &str) -> Vec<Contaminant> {
+fn build_contaminants_from_file(path: &str) -> Result<Vec<Contaminant>, String> {
+    let data = fs::read(path).map_err(|_| format!("Contaminants file {} can't be read", path))?;
     let mut out: Vec<Contaminant> = Vec::new();
-    match fs::read(path) {
-        Ok(data) => {
-            let parsed = parse_tsv_two_columns(&data);
-            for i in 0..parsed.len() {
-                let name = parsed[i].0.clone();
-                let src = parsed[i].1.clone();
-                out.push(make_contaminant(name, src.as_slice()));
-            }
-        }
-        Err(_) => {}
+    for (name, seq) in parse_tsv_two_columns(&data) {
+        out.push(make_contaminant(name, seq.as_slice()));
     }
-    out
+    Ok(out)
 }
 
 fn default_adapters() -> Vec<(String, Vec<u8>)> {
@@ -1578,10 +1561,10 @@ fn default_adapters() -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn load_adapters(path: &str) -> Vec<(String, Vec<u8>)> {
+fn load_adapters(path: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
     match fs::read(path) {
-        Ok(data) => parse_tsv_two_columns(&data),
-        Err(_) => default_adapters(),
+        Ok(data) => Ok(parse_tsv_two_columns(&data)),
+        Err(_) => Err(format!("Adapters file {} can't be read", path)),
     }
 }
 
@@ -2060,7 +2043,76 @@ fn flush_qual_bins(st: &mut Stats) {
     st.qual_bins_pending = 0;
 }
 
-fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool) {
+/// Counts a read's quality characters. One that is not ASCII, which FastQC rejects too, goes to `bad_qual` instead.
+#[inline(always)]
+fn add_qual_record(st: &mut Stats, qual: &[u8], use_bins: bool) {
+    let qual_len = qual.len();
+    if qual_len == 0 {
+        return;
+    }
+    if st.qual_positions < qual_len {
+        st.qual_positions = qual_len;
+    }
+    let need = qual_len * QUAL_MAX;
+    let mut sum: usize = 0;
+    if use_bins {
+        let bneed = qual_len * 64;
+        if st.qual_bins.len() < bneed {
+            st.qual_bins.resize(bneed, 0);
+        }
+        let mut boff = 0usize;
+        for i in 0..qual_len {
+            let ch = qual[i] as usize;
+            if ch < st.lowest_char {
+                st.lowest_char = ch;
+            }
+            if ch >= 32 && ch < 96 {
+                st.qual_bins[boff + ch - 32] += 1;
+            } else {
+                if ch >= 128 {
+                    st.bad_qual = if ch > st.bad_qual { ch } else { st.bad_qual };
+                    return;
+                }
+                if st.qual_flat.len() < need {
+                    st.qual_flat.resize(need, 0);
+                }
+                st.qual_flat[i * QUAL_MAX + ch] += 1;
+            }
+            boff += 64;
+            sum += ch;
+        }
+    } else {
+        if st.qual_flat.len() < need {
+            st.qual_flat.resize(need, 0);
+        }
+        let mut off = 0usize;
+        for i in 0..qual_len {
+            let ch = qual[i] as usize;
+            if ch < st.lowest_char {
+                st.lowest_char = ch;
+            }
+            if ch >= 128 {
+                st.bad_qual = if ch > st.bad_qual { ch } else { st.bad_qual };
+                return;
+            }
+            st.qual_flat[off + ch] += 1;
+            off += QUAL_MAX;
+            sum += ch;
+        }
+    }
+    st.avg_qual[sum / qual_len] += 1;
+    if use_bins {
+        st.qual_bins_pending += 1;
+        if st.qual_bins_pending >= 32768 {
+            flush_qual_bins(st);
+        }
+    }
+}
+
+/// Counts what the serial and the chunk path share. For a read that is not filtered out, it gives
+/// the length that its GC content is taken over and the G and C in that.
+#[inline(always)]
+fn add_record_common(st: &mut Stats, seq: &[u8], qual: &[u8], filtered: bool) -> Option<(usize, u64)> {
     let seq_len = seq.len();
     let qual_len = qual.len();
 
@@ -2094,15 +2146,14 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
                 st.lowest_char = ch;
             }
         }
-        return;
+        return None;
     }
 
     if st.len_counts.len() <= seq_len {
         st.len_counts.resize(seq_len + 1, 0);
     }
     st.len_counts[seq_len] += 1;
-
-    let mut sum: usize = 0;
+    add_qual_record(st, qual, seq_len >= 512);
     let glen: usize = if seq_len > 1000 {
         (seq_len / 1000) * 1000
     } else if seq_len > 100 {
@@ -2110,113 +2161,15 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
     } else {
         seq_len
     };
-    if qual_len == seq_len && qual_len > 0 {
-        if st.qual_positions < qual_len {
-            st.qual_positions = qual_len;
-        }
-        let need = qual_len * QUAL_MAX;
-        let use_bins = seq_len >= 512;
-        if use_bins {
-            let bneed = qual_len * 64;
-            if st.qual_bins.len() < bneed {
-                st.qual_bins.resize(bneed, 0);
-            }
-            let mut boff = 0usize;
-            for i in 0..seq_len {
-                let ch = qual[i] as usize;
-                if ch < st.lowest_char {
-                    st.lowest_char = ch;
-                }
-                if ch >= 32 && ch < 96 {
-                    st.qual_bins[boff + ch - 32] += 1;
-                } else {
-                    if st.qual_flat.len() < need {
-                        st.qual_flat.resize(need, 0);
-                    }
-                    st.qual_flat[i * QUAL_MAX + ch] += 1;
-                }
-                boff += 64;
-                sum += ch;
-            }
-        } else {
-            if st.qual_flat.len() < need {
-                st.qual_flat.resize(need, 0);
-            }
-            let mut off = 0usize;
-            for i in 0..seq_len {
-                let ch = qual[i] as usize;
-                if ch < st.lowest_char {
-                    st.lowest_char = ch;
-                }
-                st.qual_flat[off + ch] += 1;
-                off += QUAL_MAX;
-                sum += ch;
-            }
-        }
-        let avg = sum / seq_len;
-        st.avg_qual[avg] += 1;
-        if use_bins {
-            st.qual_bins_pending += 1;
-            if st.qual_bins_pending >= 32768 {
-                flush_qual_bins(st);
-            }
-        }
-    } else {
-        if qual_len > 0 {
-            if st.qual_positions < qual_len {
-                st.qual_positions = qual_len;
-            }
-            let need = qual_len * QUAL_MAX;
-            let use_bins = seq_len >= 512;
-            if use_bins {
-                let bneed = qual_len * 64;
-                if st.qual_bins.len() < bneed {
-                    st.qual_bins.resize(bneed, 0);
-                }
-                let mut boff = 0usize;
-                for i in 0..qual_len {
-                    let ch = qual[i] as usize;
-                    if ch < st.lowest_char {
-                        st.lowest_char = ch;
-                    }
-                    if ch >= 32 && ch < 96 {
-                        st.qual_bins[boff + ch - 32] += 1;
-                    } else {
-                        if st.qual_flat.len() < need {
-                            st.qual_flat.resize(need, 0);
-                        }
-                        st.qual_flat[i * QUAL_MAX + ch] += 1;
-                    }
-                    boff += 64;
-                    sum += ch;
-                }
-            } else {
-                if st.qual_flat.len() < need {
-                    st.qual_flat.resize(need, 0);
-                }
-                let mut off = 0usize;
-                for i in 0..qual_len {
-                    let ch = qual[i] as usize;
-                    if ch < st.lowest_char {
-                        st.lowest_char = ch;
-                    }
-                    st.qual_flat[off + ch] += 1;
-                    off += QUAL_MAX;
-                    sum += ch;
-                }
-            }
-            let avg = sum / qual_len;
-            st.avg_qual[avg] += 1;
-            if use_bins {
-                st.qual_bins_pending += 1;
-                if st.qual_bins_pending >= 32768 {
-                    flush_qual_bins(st);
-                }
-            }
-        }
-    }
-    let gc_for_glen = add_vbase_record(st, seq, glen);
-    add_gc_record(st, glen, gc_for_glen as usize);
+    let gc = add_vbase_record(st, seq, glen);
+    Some((glen, gc))
+}
+
+fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_on: bool, dup_len: usize, filtered: bool) {
+    let Some((glen, gc)) = add_record_common(st, seq, qual, filtered) else {
+        return;
+    };
+    add_gc_record(st, glen, gc as usize);
     add_adapter_record(st, seq);
     add_tile_record(st, header, qual);
     if kmers_on {
@@ -2224,7 +2177,6 @@ fn add_record_seq(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], kmers_
     }
     add_dup_record(st, seq, dup_len);
 }
-
 
 fn clone_adapters(adapters: &Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2380,159 +2332,11 @@ fn next_record(data: &[u8], pos: &mut usize, line_no: &mut u64, last: bool) -> R
 /// statistics plus per-read GC pairs (replayed in order at merge time).
 /// Duplication/tile/kmer run on a separate sidecar worker over the whole file.
 fn add_record_chunk(st: &mut Stats, header: &[u8], seq: &[u8], qual: &[u8], dup_len: usize, filtered: bool) {
-    let seq_len = seq.len();
-    let qual_len = qual.len();
-    st.n_seqs += 1;
-    st.total_bases += seq_len as u64;
-    if st.n_seqs == 1 {
-        st.min_len = seq_len as u64;
-        st.max_len = seq_len as u64;
-    } else {
-        if (seq_len as u64) < st.min_len {
-            st.min_len = seq_len as u64;
-        }
-        if (seq_len as u64) > st.max_len {
-            st.max_len = seq_len as u64;
-        }
-    }
-    if filtered {
-        let mut bc: [u64; 6] = [0, 0, 0, 0, 0, 0];
-        for i in 0..seq_len {
-            let code = BASE_CODE[seq[i] as usize] as usize;
-            bc[code] += 1;
-        }
-        st.ca += bc[1];
-        st.cc += bc[2];
-        st.cg += bc[3];
-        st.ct += bc[4];
-        for i in 0..qual_len {
-            let ch = qual[i] as usize;
-            if ch < st.lowest_char {
-                st.lowest_char = ch;
-            }
-        }
+    let Some((glen, gc)) = add_record_common(st, seq, qual, filtered) else {
         return;
-    }
-    if st.len_counts.len() <= seq_len {
-        st.len_counts.resize(seq_len + 1, 0);
-    }
-    st.len_counts[seq_len] += 1;
-    let glen: usize = if seq_len > 1000 {
-        (seq_len / 1000) * 1000
-    } else if seq_len > 100 {
-        (seq_len / 100) * 100
-    } else {
-        seq_len
     };
-    let mut sum: usize = 0;
-    if qual_len == seq_len && qual_len > 0 {
-        if st.qual_positions < qual_len {
-            st.qual_positions = qual_len;
-        }
-        let need = qual_len * QUAL_MAX;
-        let use_bins = seq_len >= 512;
-        if use_bins {
-            let bneed = qual_len * 64;
-            if st.qual_bins.len() < bneed {
-                st.qual_bins.resize(bneed, 0);
-            }
-            let mut boff = 0usize;
-            for i in 0..seq_len {
-                let ch = qual[i] as usize;
-                if ch < st.lowest_char {
-                    st.lowest_char = ch;
-                }
-                if ch >= 32 && ch < 96 {
-                    st.qual_bins[boff + ch - 32] += 1;
-                } else {
-                    if st.qual_flat.len() < need {
-                        st.qual_flat.resize(need, 0);
-                    }
-                    st.qual_flat[i * QUAL_MAX + ch] += 1;
-                }
-                boff += 64;
-                sum += ch;
-            }
-        } else {
-            if st.qual_flat.len() < need {
-                st.qual_flat.resize(need, 0);
-            }
-            let mut off = 0usize;
-            for i in 0..seq_len {
-                let ch = qual[i] as usize;
-                if ch < st.lowest_char {
-                    st.lowest_char = ch;
-                }
-                st.qual_flat[off + ch] += 1;
-                off += QUAL_MAX;
-                sum += ch;
-            }
-        }
-        let avg = sum / seq_len;
-        st.avg_qual[avg] += 1;
-        if use_bins {
-            st.qual_bins_pending += 1;
-            if st.qual_bins_pending >= 32768 {
-                flush_qual_bins(st);
-            }
-        }
-    } else {
-        if qual_len > 0 {
-            if st.qual_positions < qual_len {
-                st.qual_positions = qual_len;
-            }
-            let need = qual_len * QUAL_MAX;
-            let use_bins = seq_len >= 512;
-            if use_bins {
-                let bneed = qual_len * 64;
-                if st.qual_bins.len() < bneed {
-                    st.qual_bins.resize(bneed, 0);
-                }
-                let mut boff = 0usize;
-                for i in 0..qual_len {
-                    let ch = qual[i] as usize;
-                    if ch < st.lowest_char {
-                        st.lowest_char = ch;
-                    }
-                    if ch >= 32 && ch < 96 {
-                        st.qual_bins[boff + ch - 32] += 1;
-                    } else {
-                        if st.qual_flat.len() < need {
-                            st.qual_flat.resize(need, 0);
-                        }
-                        st.qual_flat[i * QUAL_MAX + ch] += 1;
-                    }
-                    boff += 64;
-                    sum += ch;
-                }
-            } else {
-                if st.qual_flat.len() < need {
-                    st.qual_flat.resize(need, 0);
-                }
-                let mut off = 0usize;
-                for i in 0..qual_len {
-                    let ch = qual[i] as usize;
-                    if ch < st.lowest_char {
-                        st.lowest_char = ch;
-                    }
-                    st.qual_flat[off + ch] += 1;
-                    off += QUAL_MAX;
-                    sum += ch;
-                }
-            }
-            let avg = sum / qual_len;
-            st.avg_qual[avg] += 1;
-            if use_bins {
-                st.qual_bins_pending += 1;
-                if st.qual_bins_pending >= 32768 {
-                    flush_qual_bins(st);
-                }
-            }
-        }
-    }
-    let gc_for_glen = add_vbase_record(st, seq, glen);
     if glen > 0 {
-        st.gc_pairs.push(((glen as u64) << 32) | (gc_for_glen & 0xffff_ffffu64));
+        st.gc_pairs.push(((glen as u64) << 32) | (gc & 0xffff_ffffu64));
     }
     add_adapter_record(st, seq);
 }
@@ -2618,14 +2422,28 @@ fn parse_into(st: &mut Stats, data: &[u8], groups: u8, kmers_on: bool, dup_len: 
 const READ_SIZE: usize = 4 * 1024 * 1024;
 const READ_ERR: &str = "I/O error reading input file";
 
+enum Raw {
+    File(std::fs::File),
+    Stdin(io::Stdin),
+}
+
+impl Read for Raw {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Raw::File(file) => file.read(out),
+            Raw::Stdin(stdin) => stdin.read(out),
+        }
+    }
+}
+
 /// Where a file's text comes from. Both start with the bytes that were read to tell which it is.
 enum Source {
-    Plain(Vec<u8>, std::fs::File),
-    Gzip(gzip::Reader<std::fs::File>),
+    Plain(Vec<u8>, Raw),
+    Gzip(gzip::Reader<Raw>),
 }
 
 impl Source {
-    fn new(file: std::fs::File, start: Vec<u8>, is_gz: bool) -> Source {
+    fn new(file: Raw, start: Vec<u8>, is_gz: bool) -> Source {
         if is_gz { Source::Gzip(gzip::Reader::new(file, start)) } else { Source::Plain(start, file) }
     }
 
@@ -2828,6 +2646,9 @@ fn merge_chunk_into(fin: &mut Stats, chunk: &mut Stats) {
         if chunk.lowest_char < fin.lowest_char {
             fin.lowest_char = chunk.lowest_char;
         }
+        if chunk.bad_qual > fin.bad_qual {
+            fin.bad_qual = chunk.bad_qual;
+        }
         if chunk.qual_positions > fin.qual_positions {
             fin.qual_positions = chunk.qual_positions;
         }
@@ -2929,7 +2750,7 @@ fn is_regular_file(path: &str) -> bool {
 
 fn is_long_read_file(path: &str, is_gz: bool) -> bool {
     let mut source = match fs::File::open(path) {
-        Ok(f) => Source::new(f, Vec::new(), is_gz),
+        Ok(f) => Source::new(Raw::File(f), Vec::new(), is_gz),
         Err(_) => return false,
     };
     let mut buf = vec![0u8; 1024 * 1024];
@@ -4355,9 +4176,27 @@ fn render_module_group(g: usize, st: &Stats, filename: &str, encoding: &str, mod
 }
 
 fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_path: &str, opts: &Opts) -> u8 {
-    let adapter_defs = match &opts.adapter_file {
+    let loaded = match &opts.adapter_file {
         Some(path) => load_adapters(path.as_str()),
-        None => default_adapters(),
+        None => Ok(default_adapters()),
+    };
+    let adapter_defs = match loaded {
+        Ok(defs) => defs,
+        Err(msg) => {
+            eprintln!("[ERROR] {}", msg);
+            return 1;
+        }
+    };
+    let loaded = match &opts.contaminant_file {
+        Some(path) => build_contaminants_from_file(path.as_str()),
+        None => Ok(build_contaminants()),
+    };
+    let contams = match loaded {
+        Ok(list) => list,
+        Err(msg) => {
+            eprintln!("[ERROR] {}", msg);
+            return 1;
+        }
     };
     let mut limits = default_limits();
     match &opts.limits_file {
@@ -4378,86 +4217,62 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
     let casava_filter = opts.casava && !opts.nofilter;
     for fi in 0..files.len() {
         let path = files[fi].as_str();
-        if is_stdin && fi == 0 {
-            let mut data: Vec<u8> = Vec::new();
-            let mut input = io::stdin();
-            match input.read_to_end(&mut data) {
-                Ok(_) => {}
-                Err(_) => {
-                    eprintln!("Failed to process file stdin");
-                    return 1;
-                }
-            }
-            let magic_gz = data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b;
-            let mut decoded: Vec<u8>;
-            if ends_with_gz(path) || magic_gz {
-                let h = std::thread::spawn(move || gzip::decode_all(data.as_slice()));
-                match h.join() {
-                    Ok(Some(d)) => {
-                        decoded = d;
-                    }
-                    _ => {
-                        eprintln!("Failed to process file {}", display_name);
-                        return 1;
-                    }
-                }
-            } else {
-                decoded = data;
-            }
-            match parse_into(&mut st, decoded.as_slice(), 0, do_kmers, opts.dup_length, casava_filter, 0) {
-                Ok(_) => {}
-                Err(msg) => {
-                    eprintln!("Failed to process file {}", display_name);
-                    eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
-                    return 1;
-                }
-            }
+        let mut raw = if is_stdin {
+            Raw::Stdin(io::stdin())
         } else {
-            let mut f = match std::fs::File::open(path) {
-                Ok(f) => f,
-                Err(_) => {
-                    eprintln!("[ERROR] File {} doesn't exist", path);
-                    return 1;
-                }
-            };
-            let pdisplay = display_name_of(path);
-            let mut magic: [u8; 2] = [0u8, 0u8];
-            let mut n_magic = 0usize;
-            match f.read(magic.as_mut_slice()) {
-                Ok(n) => {
-                    n_magic = n;
-                }
+            match std::fs::File::open(path) {
+                Ok(f) => Raw::File(f),
                 Err(_) => {
                     eprintln!("[ERROR] File {} doesn't exist", path);
                     return 1;
                 }
             }
-            let magic_gz = n_magic == 2 && magic[0] == 0x1f && magic[1] == 0x8b;
-            let is_gz = ends_with_gz(path) || ends_with_gz(pdisplay.as_str()) || magic_gz;
-            let source = Source::new(f, magic[..n_magic].to_vec(), is_gz);
-            let in_chunks = opts.single_stats_parallel
-                && files.len() == 1
-                && is_regular_file(path)
-                && file_size(path) >= 1024 * 1024
-                && !(opts.threads == 2 && is_long_read_file(path, is_gz));
-            let res = if in_chunks {
-                // Decoding takes too long to do between cutting chunks.
-                let input = if is_gz { Input::Ahead(ReadAhead::new(source)) } else { Input::Direct(source) };
-                run_chunk_parallel_stats(input, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.min_length as u64, opts.max_length as u64, opts.threads)
-                    .map(|merged| st = merged)
-            } else {
-                parse_stream(&mut st, source, do_kmers, opts.dup_length, casava_filter)
-            };
-            if let Err(msg) = res {
-                eprintln!("Failed to process file {}", display_name);
-                if is_gz {
-                    eprintln!("{}", msg);
-                } else {
-                    eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
+        };
+        let mut magic: [u8; 2] = [0u8, 0u8];
+        let mut n_magic = 0usize;
+        while n_magic < 2 {
+            // A pipe may give one byte at a time.
+            match raw.read(&mut magic[n_magic..]) {
+                Ok(0) => break,
+                Ok(n) => n_magic += n,
+                Err(_) => {
+                    eprintln!("Failed to process file {}", display_name);
+                    eprintln!("{}", READ_ERR);
+                    return 1;
                 }
-                return 1;
             }
         }
+        // As in FastQC, the name given to stdin doesn't say what it holds.
+        let is_gz = (!is_stdin && ends_with_gz(path)) || (magic[0] == 0x1f && magic[1] == 0x8b);
+        let source = Source::new(raw, magic[..n_magic].to_vec(), is_gz);
+        let in_chunks = opts.single_stats_parallel
+            && files.len() == 1
+            && is_regular_file(path)
+            && file_size(path) >= 1024 * 1024
+            && !(opts.threads == 2 && is_long_read_file(path, is_gz));
+        let res = if in_chunks {
+            // Decoding takes too long to do between cutting chunks.
+            let input = if is_gz { Input::Ahead(ReadAhead::new(source)) } else { Input::Direct(source) };
+            run_chunk_parallel_stats(input, &adapter_defs, &limits, do_kmers, opts.dup_length, casava_filter, opts.min_length as u64, opts.max_length as u64, opts.threads)
+                .map(|merged| st = merged)
+        } else {
+            parse_stream(&mut st, source, do_kmers, opts.dup_length, casava_filter)
+        };
+        if let Err(msg) = res {
+            eprintln!("Failed to process file {}", display_name);
+            if is_gz {
+                eprintln!("{}", msg);
+            } else {
+                eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: {}", msg);
+            }
+            return 1;
+        }
+    }
+
+    if st.bad_qual > 0 {
+        eprintln!("Failed to process file {}", display_name);
+        eprintln!("uk.ac.babraham.FastQC.Sequence.SequenceFormatException: Got quality byte {}, which is not ASCII", st.bad_qual);
+        return 1;
     }
 
     flush_vbase(&mut st);
@@ -4506,10 +4321,6 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
 
     let mut p = Parts::new();
     p.data.push_str("##FastQC\t0.13.0\n");
-    let contams = match &opts.contaminant_file {
-        Some(path) => build_contaminants_from_file(path.as_str()),
-        None => build_contaminants(),
-    };
     // Module-level threading: contiguous module groups run concurrently, then
     // their data/summary blocks are concatenated in canonical report order.
     // Concurrency is capped by opts.threads, which is this file's share of the
@@ -4602,18 +4413,15 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
     let fo = build_fo_report(&p);
     if opts.write_dir {
         let _ = fs::create_dir(dir.as_str());
-        let data_path = format!("{}/fastqc_data.txt", dir);
-        let summary_path = format!("{}/summary.txt", dir);
-        let fo_path = format!("{}/fastqc.fo", dir);
-        if fs::write(data_path.as_str(), p.data.as_str()).is_err() {
-            eprintln!("Failed to process file {}", display_name);
-            return 1;
+        let files = [("fastqc_data.txt", &p.data), ("summary.txt", &p.summary), ("fastqc.fo", &fo)];
+        for (name, text) in files {
+            let path = format!("{}/{}", dir, name);
+            if fs::write(path.as_str(), text.as_str()).is_err() {
+                eprintln!("Failed to process file {}", display_name);
+                eprintln!("[ERROR] Could not write {}", path);
+                return 1;
+            }
         }
-        if fs::write(summary_path.as_str(), p.summary.as_str()).is_err() {
-            eprintln!("Failed to process file {}", display_name);
-            return 1;
-        }
-        let _ = fs::write(fo_path.as_str(), fo.as_str());
     }
     if opts.write_zip {
         let entries: [(String, &[u8]); 4] = [
@@ -4634,6 +4442,18 @@ fn process_group(files: &Vec<String>, is_stdin: bool, display_name: &str, first_
         }
     }
     0
+}
+
+/// Digits only.
+fn parse_count(s: &str) -> Option<usize> {
+    let mut v: usize = 0;
+    for b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((*b - b'0') as usize)?;
+    }
+    if s.len() == 0 { None } else { Some(v) }
 }
 
 fn run() -> u8 {
@@ -4687,25 +4507,31 @@ fn run() -> u8 {
         } else if a == "--kmers" {
             opts.kmers = true;
         } else if a == "-a" || a == "--adapters" {
-            if i + 1 < args.len() {
-                i += 1;
-                opts.adapter_file = Some(args[i].clone());
+            if i + 1 >= args.len() {
+                eprintln!("rtqc: option '{}' requires a value", a);
+                return 2;
             }
+            i += 1;
+            opts.adapter_file = Some(args[i].clone());
         } else if a == "-c" || a == "--contaminants" {
-            if i + 1 < args.len() {
-                i += 1;
-                opts.contaminant_file = Some(args[i].clone());
+            if i + 1 >= args.len() {
+                eprintln!("rtqc: option '{}' requires a value", a);
+                return 2;
             }
+            i += 1;
+            opts.contaminant_file = Some(args[i].clone());
         } else if a == "--dup_length" {
-            if i + 1 < args.len() {
-                i += 1;
-                let mut v: usize = 0;
-                for ch in args[i].as_bytes() {
-                    if *ch >= b'0' && *ch <= b'9' {
-                        v = v * 10 + ((*ch - b'0') as usize);
-                    }
+            if i + 1 >= args.len() {
+                eprintln!("rtqc: option '{}' requires a value", a);
+                return 2;
+            }
+            i += 1;
+            match parse_count(args[i].as_str()) {
+                Some(v) => opts.dup_length = v,
+                None => {
+                    eprintln!("rtqc: option '{}' requires a whole number, not '{}'", a, args[i]);
+                    return 2;
                 }
-                opts.dup_length = v;
             }
         } else if a == "-o" || a == "--outdir" {
             if i + 1 < args.len() {
@@ -4736,18 +4562,17 @@ fn run() -> u8 {
         } else if a == "-q" || a == "--quiet" || a == "--svg" || a == "--nano" {
             // accepted, no effect in rtqc (no html output)
         } else if a == "-t" || a == "--threads" {
-            if i + 1 < args.len() {
-                i += 1;
-                let mut v: usize = 0;
-                let mut any = false;
-                for ch in args[i].as_bytes() {
-                    if *ch >= b'0' && *ch <= b'9' {
-                        v = v * 10 + ((*ch - b'0') as usize);
-                        any = true;
-                    }
-                }
-                if any && v > 0 {
-                    opts.threads = v;
+            if i + 1 >= args.len() {
+                eprintln!("rtqc: option '{}' requires a value", a);
+                return 2;
+            }
+            i += 1;
+            match parse_count(args[i].as_str()) {
+                // FastQC takes 0 as not given.
+                Some(v) => opts.threads = if v > 0 { v } else { 1 },
+                None => {
+                    eprintln!("rtqc: option '{}' requires a whole number, not '{}'", a, args[i]);
+                    return 2;
                 }
             }
         } else if a == "--min_length" || a == "--max_length" {
@@ -4756,18 +4581,8 @@ fn run() -> u8 {
                 return 2;
             }
             i += 1;
-            let mut v: usize = 0;
-            let mut any = false;
-            for ch in args[i].as_bytes() {
-                if *ch >= b'0' && *ch <= b'9' {
-                    v = v * 10 + ((*ch - b'0') as usize);
-                    any = true;
-                } else {
-                    any = false;
-                    break;
-                }
-            }
-            if !any || v < 1 {
+            let v = parse_count(args[i].as_str()).unwrap_or(0);
+            if v < 1 {
                 eprintln!("[ERROR] {} value must be positive", a);
                 return 1;
             }
@@ -4841,21 +4656,27 @@ fn run() -> u8 {
     }
     files = expanded;
 
-    // 0.13.0 CLI validations: limits file must exist and be a regular file
-    match &opts.limits_file {
-        Some(path) => match fs::metadata(path.as_str()) {
-            Err(_) => {
-                eprintln!("[ERROR] Limits file {} does not exist", path);
-                return 1;
-            }
-            Ok(md) => {
-                if !md.is_file() {
-                    eprintln!("[ERROR] Limits file {} isn't a file", path);
+    // 0.13.0 CLI validations: each of these must exist and be a regular file
+    let lists = [
+        ("Contaminants", &opts.contaminant_file),
+        ("Adapters", &opts.adapter_file),
+        ("Limits", &opts.limits_file),
+    ];
+    for (kind, file) in lists {
+        if let Some(path) = file {
+            match fs::metadata(path.as_str()) {
+                Err(_) => {
+                    eprintln!("[ERROR] {} file {} does not exist", kind, path);
                     return 1;
                 }
+                Ok(md) => {
+                    if !md.is_file() {
+                        eprintln!("[ERROR] {} file {} isn't a file", kind, path);
+                        return 1;
+                    }
+                }
             }
-        },
-        None => {}
+        }
     }
 
     // 0.13.0 CLI validations: outdir must exist and be a directory
