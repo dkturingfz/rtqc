@@ -6,20 +6,20 @@
 // M3：模块 3 Per tile sequence quality / 6 Per sequence GC content / 11 Adapter Content /
 //     12 Kmer Content（--kmers，默认禁用）+ Casava tile 头解析。
 // M4-M6：模块 9 Duplication / 10 Overrepresented（内置 151 contaminants + 自定义库）、
-//     gzip（单/多成员，Rattle zlib inflate）、多文件/目录、--casava/--nofilter、
+//     gzip（单/多成员，zstream-rt 解码）、多文件/目录、--casava/--nofilter、
 //     -t 线程并行、fastqc.fo 输出。
 // 输出：<stem>_fastqc/fastqc_data.txt 与 <stem>_fastqc/summary.txt
 // 语义对齐 FastQC v0.13.0（见 docs/modules/14-format-rules.md）。
 //
-// 当前用 Rust dialect 起步（运算符、索引、强转自带 panic 检查，无需手写证明义务）；
-// 规约与证明迁移（specs/Lib.antt 已起草）在后续迭代做。
+// 本文件与 gzip.rt 用 Rust dialect（运算符、索引、强转自带 panic 检查，无需手写证明义务）；
+// core.rt 与 fastq.rt 带规约，证明在 proofs/。
 
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
 use std::env;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::sync::Arc;
 use std::simd::prelude::*;
 use crate::fastq::Outcome;
@@ -30,7 +30,6 @@ mod fastq;
 mod gzip;
 
 const QUAL_MAX: usize = 150;
-const OFFSET: usize = 33; // Sanger / Illumina 1.9
 
 const BASE_CODE: [u8; 256] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -134,7 +133,7 @@ fn format_length(original: u64) -> String {
     out
 }
 
-// ───────────────────────── gzip 解压（复用 Rattle 已验证 inflate） ─────────────────────────
+// ───────────────────────── .gz 文件名与 zip 的 CRC-32 ─────────────────────────
 
 fn ends_with_gz(path: &str) -> bool {
     path.len() >= 3 && path.as_bytes()[path.len() - 3..].eq_ignore_ascii_case(b".gz")
@@ -479,7 +478,7 @@ struct Stats {
     lowest_char: usize,
     bad_qual: usize,          // a quality byte that is not ASCII, or 0
     qual_flat: Vec<u64>,      // [pos * QUAL_MAX + char]
-    qual_bins: Vec<u16>,      // compact hot-path bins: [pos * 128 + char]
+    qual_bins: Vec<u16>,      // compact hot-path bins: [pos * 64 + char - 32]
     qual_bins_pending: u32,   // reads accumulated into qual_bins
     qual_positions: usize,
     qual_hist: Vec<Vec<u64>>, // materialized for module 02
@@ -501,7 +500,6 @@ struct Stats {
     adapter_seqs: Vec<Vec<u8>>,
     adapter_strs: Vec<String>,
     adapter_longest: usize,
-    adapter_by_first: Vec<Vec<usize>>,
     adapter_bp: bool,
     adapter_simd_default: bool,
     adapter_mask1: Vec<u64>,
@@ -569,7 +567,6 @@ fn new_stats() -> Stats {
         adapter_seqs: Vec::new(),
         adapter_strs: Vec::new(),
         adapter_longest: 0,
-        adapter_by_first: Vec::new(),
         adapter_bp: false,
         adapter_simd_default: false,
         adapter_mask1: Vec::new(),
@@ -1260,26 +1257,6 @@ fn dup_bucket(h: u64) -> usize {
     (x as usize) & 262143
 }
 
-fn dup_truncate(seq: &[u8], dup_len: usize) -> Vec<u8> {
-    let take: usize;
-    if dup_len > 0 {
-        if dup_len < seq.len() {
-            take = dup_len;
-        } else {
-            take = seq.len();
-        }
-    } else if seq.len() > 50 {
-        take = 50;
-    } else {
-        take = seq.len();
-    }
-    let mut out: Vec<u8> = Vec::new();
-    for i in 0..take {
-        out.push(seq[i]);
-    }
-    out
-}
-
 fn add_dup_record(st: &mut Stats, seq: &[u8], dup_len: usize) {
     st.dup_total += 1;
     let take: usize;
@@ -1841,10 +1818,6 @@ fn module_overrepresented(st: &Stats, filename: &str, contams: &Vec<Contaminant>
     add_module(p, "Overrepresented sequences", status, filename, &body);
 }
 
-fn upper(b: u8) -> u8 {
-    core::upper_byte(b)
-}
-
 fn flush_vbase(st: &mut Stats) {
     if st.vbase_pending == 0 {
         return;
@@ -2216,24 +2189,6 @@ fn new_stats_with_adapters(adapters: &Vec<(String, Vec<u8>)>) -> Stats {
         }
     }
     st.adapter_longest = longest_adapter;
-    for _ in 0..5 {
-        st.adapter_by_first.push(Vec::new());
-    }
-    for a in 0..st.adapter_seqs.len() {
-        let b = if st.adapter_seqs[a].len() > 0 { st.adapter_seqs[a][0] } else { 0 };
-        let g: usize = if b == b'A' {
-            0
-        } else if b == b'C' {
-            1
-        } else if b == b'G' {
-            2
-        } else if b == b'T' {
-            3
-        } else {
-            4
-        };
-        st.adapter_by_first[g].push(a);
-    }
     if st.adapter_seqs.len() > 0 && st.adapter_seqs.len() <= 8 {
         let mut ok = true;
         for a in 0..st.adapter_seqs.len() {
@@ -2967,28 +2922,6 @@ fn parse_stream(st: &mut Stats, source: Source, kmers_on: bool, dup_len: usize, 
 
 // ───────────────────────── 各模块计算与渲染 ─────────────────────────
 
-fn hist_total(h: &Vec<u64>) -> u64 {
-    // verified core::sum_u64 (u128 sum cast to u64: histogram counts fit)
-    core::sum_u64(h.as_slice()) as u64
-}
-
-fn pos_mean(h: &Vec<u64>, offset: usize) -> f64 {
-    // verified core::pos_mean_parts (weighted sum + count); final double division as in Java
-    let (wsum, cnt) = core::pos_mean_parts(h.as_slice(), offset);
-    (wsum as f64) / (cnt as f64)
-}
-
-/// QualityCount.getPercentile：total = count*p/100（截断），首个累计 >= total 的字符。
-fn pos_percentile(h: &Vec<u64>, offset: usize, p: usize) -> f64 {
-    // verified core::sum_u64 + core::pos_percentile scan; threshold floor(s*p/100) via u128 split
-    let s = core::sum_u64(h.as_slice());
-    let total: u128 = (s / 100) * (p as u128) + ((s % 100) * (p as u128)) / 100;
-    match core::pos_percentile(h.as_slice(), offset, total) {
-        Some(j) => j as f64,
-        None => -1.0,
-    }
-}
-
 /// 组内分位数：只统计 totalCount>100 的位置，非加权平均；无 → NaN。
 fn group_percentile(hists: &Vec<Vec<u64>>, g: (usize, usize), offset: usize, p: usize) -> f64 {
     // verified core::group_percentile_parts (p must be one of 10/25/50/75/90)
@@ -3450,9 +3383,6 @@ fn module_length_distribution(st: &Stats, filename: &str, mode: u8, p: &mut Part
     } else {
         let span = max_len - min_len;
         let mut base: i64 = 1;
-        while base > span {
-            base /= 10;
-        }
         'outer: loop {
             let divs = [1i64, 2, 5];
             for d in 0..3 {
