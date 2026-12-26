@@ -1,4 +1,5 @@
-// rtqc — FastQC-compatible sequencing QC tool written in Rattle, with formally verified core statistics functions.
+// rtqc — FastQC-compatible sequencing QC tool written in Rattle.
+// What is proved and what is only tested: see the README.
 //
 // 已实现：单文件 FASTQ（普通文本 + stdin）；
 // M2：模块 1 Basic Statistics / 2 Per base sequence quality / 4 Per sequence quality scores /
