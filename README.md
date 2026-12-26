@@ -1,9 +1,10 @@
 # rtqc
 
-**FastQC-compatible sequencing quality-control tool written in [Rattle](https://github.com/anthropics/rattle) — with formally verified core statistics functions.**
+**FastQC-compatible sequencing quality-control tool written in [Rattle](https://github.com/anthropics/rattle), with proofs for FASTQ record parsing, gzip decoding and part of the statistics.**
 
 用 Rattle 重写的 FASTQ 测序质控工具：完整复刻原版 FastQC v0.13.0 的 12 个标准模块，
-输出与 MultiQC 兼容的 `fastqc_data.txt` / `summary.txt`；核心统计函数和 FASTQ 切分规则带 AnTT 形式化规约与证明。
+输出与 MultiQC 兼容的 `fastqc_data.txt` / `summary.txt`。
+FASTQ 切分、gzip 解码和一部分统计计算有形式化证明，范围见[下文](#哪些有形式化证明)。
 
 > rtqc = **R**attle + Quali**t**y **C**ontrol（也读作 “right QC”）
 > 权威基准：FastQC v0.13.0（Java 原版）—— 黄金测试要求输出逐字节一致。
@@ -42,6 +43,21 @@
 - 各工具都用默认设置，工作量不完全相同：其他工具还会生成 HTML 报告，Sequali 的统计模块也不同；
   `.gz` 时 rtqc 的解码线程不计入 `-t`。
 - 用时、CPU、内存和 98 GB 套件的结果见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
+
+## 哪些有形式化证明
+
+`bazel build` 会检查全部证明，任何一条不成立都无法构建；其前提见 [Rattle 的信任假设](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md)。
+
+| 部分 | 证明了什么 |
+|---|---|
+| 整个程序 | 内存安全，没有未定义行为。这不排除报错退出，也不说明结果正确 |
+| FASTQ 切分（`src/fastq.rt`，含 SIMD 换行查找） | 空行、四行记录、`@`/`+` 检查、`\r\n` 和截断都符合 `specs/Fastq.antt` 的规则 |
+| gzip 解码（[zstream-rt](https://github.com/dkturingfz/zstream-rt)） | 输出等于其参考解码器对整个输入的结果，与输入如何分段无关；证明在该项目中 |
+| 由计数算出结果（`src/core.rt`） | 位置分组、每组质量的均值和分位数、中位长度、%GC 符合 `specs/Lib.antt` 的定义 |
+
+**没有功能证明的：** 逐条 read 的计数（碱基、质量、GC、接头、重复序列、k-mer 等，含其中的 SIMD 代码）、
+多线程合并、其余模块的计算、报告输出和命令行。这些靠与 FastQC v0.13.0 逐字节对比的黄金测试、
+回归测试和随机差分测试来检查，不是证明。规约本身是否与 FastQC 一致，也由这些测试检查，不在证明范围内。
 
 ## 使用
 
@@ -95,7 +111,7 @@ python3 tests/fuzz_diff.py --cases 30   # 随机差分：-t1/2/3/4、stdin、.gz
 ```
 src/         Rattle 代码 + 契约（.rt）
 specs/       AnTT 数学定义
-proofs/      AnTT 证明（default_tactic / Invariants / Fastq：`src/fastq.rt` 的规则）
+proofs/      AnTT 证明（Lib：`src/core.rt`；Fastq：`src/fastq.rt`；Invariants：循环不变式）
 tests/       黄金数据 + 与原版 diff 脚本
 docs/        设计文档与模块规约
 ```
